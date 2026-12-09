@@ -21,6 +21,13 @@ MAX_JOB_SECONDS = 21600
 MAX_OUTPUT_CHUNK = 16384
 MAX_ACTIVE_JOBS = 8
 MAX_STORED_JOBS = 250
+ARCHIVE_HIGH_WATER = 225
+ARCHIVE_TARGET = 150
+_ARCHIVE_BATCH = re.compile(r"[0-9]{8}T[0-9]{6}Z\Z")
+
+
+class JobAdmissionError(ValueError):
+    """Safe, actionable admission failure; never includes argv or private paths."""
 
 
 def atomic_json(path: Path, value: dict) -> None:
@@ -60,13 +67,82 @@ class Jobs:
                 st.st_uid != os.getuid() or st.st_mode & 0o077):
             raise ValueError("Job state must be a private owner-only directory")
 
+    @staticmethod
+    def _private_dir(path: Path) -> bool:
+        try:
+            st = path.lstat()
+            return stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077
+        except FileNotFoundError:
+            return False
+
+    def _archives(self, create: bool = False):
+        root = self.root.parent / "jobs-archive"
+        if create:
+            root.mkdir(mode=0o700, exist_ok=True)
+        if not root.exists() and not root.is_symlink():
+            return []
+        if not self._private_dir(root):
+            raise JobAdmissionError("Job archive must be a private owner-only directory")
+        # Also recognize archives created manually by the previous maintenance run.
+        return [root] + [p for p in root.iterdir()
+                         if _ARCHIVE_BATCH.fullmatch(p.name) and self._private_dir(p)]
+
+    def _archived_folders(self):
+        for root in self._archives():
+            yield from (p for p in root.iterdir()
+                        if JOB_ID.fullmatch(p.name) and self._private_dir(p))
+
     def _folder(self, job_id: str) -> Path:
         if not isinstance(job_id, str) or JOB_ID.fullmatch(job_id) is None:
             raise ValueError("Invalid job ID")
         folder = self.root / job_id
-        if folder.is_symlink() or not folder.is_dir():
-            raise ValueError("Unknown job ID")
-        return folder
+        if self._private_dir(folder):
+            return folder
+        for root in self._archives():
+            folder = root / job_id
+            if self._private_dir(folder):
+                return folder
+        raise ValueError("Unknown job ID")
+
+    def _archive_finished(self, previous: list[Path], target: int) -> list[Path]:
+        """Admission lock held. Move only complete, unreferenced private records."""
+        refs = set()
+        checkpoints = self.root.parent / "checkpoints"
+        if checkpoints.exists():
+            if not self._private_dir(checkpoints):
+                raise JobAdmissionError("Invalid checkpoint storage; automatic archiving stopped")
+            for f in checkpoints.glob("*.json"):
+                try:
+                    record = self._load(f)
+                    if record.get("job_id"):
+                        refs.add(record["job_id"])
+                except (ValueError, OSError, TypeError, AttributeError):
+                    raise JobAdmissionError("Unreadable checkpoint; automatic archiving stopped") from None
+        candidates = []
+        allowed = {"meta.json", "result.json", "stdout.log", "stderr.log", "spec.json", "cancel"}
+        for p in previous:
+            if p.name in refs or not self._private_dir(p):
+                continue
+            try:
+                meta = self._load(p / "meta.json")
+                result = self._load(p / "result.json")
+                if result.get("status") not in {"completed", "failed", "cancelled", "timed_out", "spawn_error", "worker_error"}:
+                    continue
+                if any(f.name not in allowed or f.is_symlink() or not f.is_file() for f in p.iterdir()):
+                    continue
+                candidates.append((int(meta["started_at"]), p))
+            except (ValueError, OSError, KeyError, TypeError, AttributeError):
+                continue
+        if not candidates:
+            return previous
+        root = self._archives(create=True)[0]
+        moved = set()
+        for _, p in sorted(candidates)[:max(0, len(previous)-target)]:
+            if any((r / p.name).exists() or (r / p.name).is_symlink() for r in self._archives()):
+                continue
+            os.rename(p, root / p.name)
+            moved.add(p.name)
+        return [p for p in previous if p.name not in moved]
 
     @staticmethod
     def _load(path: Path) -> dict:
@@ -89,18 +165,18 @@ class Jobs:
         if (not isinstance(argv, list) or not 1 <= len(argv) <= 40 or
                 not all(isinstance(arg, str) and arg and "\x00" not in arg for arg in argv) or
                 sum(map(len, argv)) > 8192 or not os.path.isabs(argv[0])):
-            raise ValueError("Need an absolute executable and 1–40 bounded argv")
+            raise JobAdmissionError("Need an absolute executable and 1–40 bounded argv")
         if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= MAX_JOB_SECONDS:
-            raise ValueError("Job timeout must be 1–21600 seconds")
+            raise JobAdmissionError("Job timeout must be 1–21600 seconds")
         if not os.path.isdir(cwd):
-            raise ValueError("Working directory missing")
+            raise JobAdmissionError("Working directory missing")
         if task_label is not None and (not isinstance(task_label, str)
                 or len(task_label) > 64 or not task_label
                 or not all(c.isprintable() for c in task_label)):
-            raise ValueError("Task label must be 1–64 printable characters")
+            raise JobAdmissionError("Task label must be 1–64 printable characters")
         if idempotency_key is not None and (not isinstance(idempotency_key, str)
                 or not re.fullmatch(r"[a-zA-Z0-9_.:-]{8,128}", idempotency_key)):
-            raise ValueError("Idempotency key must be 8–128 safe characters")
+            raise JobAdmissionError("Idempotency key must be 8–128 safe characters")
         key_hash = (hashlib.sha256(idempotency_key.encode()).hexdigest()
                     if idempotency_key else None)
         fingerprint = hashlib.sha256(json.dumps(
@@ -111,21 +187,23 @@ class Jobs:
             previous = [p for p in self.root.iterdir()
                         if p.is_dir() and JOB_ID.fullmatch(p.name)]
             if key_hash is not None:
-                for p in previous:
+                for p in [*previous, *self._archived_folders()]:
                     try:
                         info = self._load(p / "meta.json")
                     except (OSError, ValueError):
                         continue
                     if info.get("idempotency_hash") == key_hash:
                         if info.get("request_fingerprint") != fingerprint:
-                            raise ValueError("Idempotency key already belongs to a different command")
+                            raise JobAdmissionError("Idempotency key already belongs to a different command")
                         return {"job_id": p.name,
-                                "status": self.status(p.name)["status"],
+                                "status": self._status_unlocked(p.name)["status"],
                                 "timeout_seconds": info["timeout_seconds"],
                                 "task_label": info.get("task_label"),
                                 "reused": True}
+            if len(previous) >= min(ARCHIVE_HIGH_WATER, MAX_STORED_JOBS):
+                previous = self._archive_finished(previous, min(ARCHIVE_TARGET, max(0, MAX_STORED_JOBS-1)))
             if len(previous) >= MAX_STORED_JOBS:
-                raise ValueError("Job history limit reached; purge finished jobs")
+                raise JobAdmissionError("Job history is full; no archivable completed jobs. Retain checkpoints or explicitly remove obsolete records.")
             active = 0
             for previous_folder in previous:
                 try:
@@ -135,7 +213,7 @@ class Jobs:
                 except (ValueError, OSError):
                     continue
             if active >= MAX_ACTIVE_JOBS:
-                raise ValueError("Too many active jobs; wait or cancel a job")
+                raise JobAdmissionError("Too many active jobs; wait or cancel a job")
             job_id = uuid.uuid4().hex
             folder = self.root / job_id
             folder.mkdir(mode=0o700)
@@ -176,6 +254,10 @@ class Jobs:
                 raise
 
     def status(self, job_id: str) -> dict:
+        with self.coordinator.lock("jobs", "admission", timeout=5):
+            return self._status_unlocked(job_id)
+
+    def _status_unlocked(self, job_id: str) -> dict:
         folder = self._folder(job_id)
         meta = self._load(folder / "meta.json")
         result_path = folder / "result.json"
@@ -200,6 +282,10 @@ class Jobs:
         }
 
     def list(self, limit: int = 20) -> dict:
+        with self.coordinator.lock("jobs", "admission", timeout=5):
+            return self._list_unlocked(limit)
+
+    def _list_unlocked(self, limit: int = 20) -> dict:
         if type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("Limit must be 1–50")
         ids = sorted((x for x in self.root.iterdir() if x.is_dir() and JOB_ID.fullmatch(x.name)),
@@ -207,12 +293,17 @@ class Jobs:
         result = []
         for p in ids[:limit]:
             try:
-                result.append(self.status(p.name))
+                result.append(self._status_unlocked(p.name))
             except (OSError, ValueError):
                 continue
         return {"jobs": result}
 
     def output(self, job_id: str, stream: str = "stdout", offset: int = 0,
+               limit_bytes: int = 8192) -> dict:
+        with self.coordinator.lock("jobs", "admission", timeout=5):
+            return self._output_unlocked(job_id, stream, offset, limit_bytes)
+
+    def _output_unlocked(self, job_id: str, stream: str = "stdout", offset: int = 0,
                limit_bytes: int = 8192) -> dict:
         folder = self._folder(job_id)
         if stream not in ("stdout", "stderr"):
@@ -233,9 +324,13 @@ class Jobs:
             os.close(fd)
 
     def purge(self, job_id: str) -> dict:
+        with self.coordinator.lock("jobs", "admission", timeout=5):
+            return self._purge_unlocked(job_id)
+
+    def _purge_unlocked(self, job_id: str) -> dict:
         """Delete finished job metadata/logs (not arbitrary filesystem paths)."""
         folder = self._folder(job_id)
-        status = self.status(job_id)["status"]
+        status = self._status_unlocked(job_id)["status"]
         if status in ("running", "starting", "cancelling"):
             raise ValueError("Cancel/wait for the job before removing its logs")
         allowed = {"meta.json", "result.json", "stdout.log", "stderr.log", "spec.json", "cancel"}
@@ -248,9 +343,13 @@ class Jobs:
         return {"job_id": job_id, "removed": True}
 
     def cancel(self, job_id: str) -> dict:
+        with self.coordinator.lock("jobs", "admission", timeout=5):
+            return self._cancel_unlocked(job_id)
+
+    def _cancel_unlocked(self, job_id: str) -> dict:
         folder = self._folder(job_id)
         meta = self._load(folder / "meta.json")
-        current = self.status(job_id)
+        current = self._status_unlocked(job_id)
         if current["status"] not in ("running", "cancelling"):
             return {"job_id": job_id, "status": current["status"], "signal_sent": False}
         marker = folder / "cancel"

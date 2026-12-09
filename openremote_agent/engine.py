@@ -13,7 +13,7 @@ import time
 from .audit import Audit
 from .config import Config, ROLES
 from .filesystem import SafeFiles
-from .jobs import Jobs
+from .jobs import Jobs, JobAdmissionError
 from .checkpoints import Checkpoints
 from .coordination import Coordinator
 from .transfers import Transfers
@@ -325,6 +325,9 @@ class Agent:
             with self._file_area(workspace) as area:
                 result = self.jobs.start(argv, str(area.root), timeout_seconds,
                                          task_label=task_label, idempotency_key=idempotency_key)
+        except JobAdmissionError as exc:
+            self.audit.record("start_job", "denied", started)
+            raise ValueError(str(exc)) from None
         except (ValueError, OSError):
             self.audit.record("start_job", "denied", started)
             raise ValueError("Invalid job command, workspace or timeout") from None
