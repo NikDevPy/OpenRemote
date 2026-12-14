@@ -5,6 +5,7 @@ reachable over TCP or Tailscale. Consent must be approved on the target screen.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,15 +16,16 @@ import time
 
 
 class DesktopClient:
-    def __init__(self):
-        self.sock = Path(f"/run/user/{os.getuid()}/openremote-desktop.sock")
+    def __init__(self, state=None):
+        suffix = "-" + hashlib.sha256(os.fsencode(Path(state).absolute())).hexdigest()[:24] if state is not None else ""
+        self.sock = Path(f"/run/user/{os.getuid()}/openremote-desktop{suffix}.sock")
 
     def _rpc(self, op: str, **params):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
             conn.settimeout(85)
             conn.connect(str(self.sock))
             message = json.dumps({"op": op, **params}, ensure_ascii=False).encode()
-            if len(message) > 8192:
+            if len(message) > 32768:
                 raise ValueError("Команда рабочего стола слишком длинная")
             conn.sendall(message + b"\n")
             raw = bytearray()
@@ -76,11 +78,20 @@ class DesktopClient:
             return {"connected": False, "input_granted": False,
                     "native_width": 0, "native_height": 0,
                     "image_width": 0, "image_height": 0,
-                    "backend": "xdg-desktop-portal"}
+                    "backend": "xdg-desktop-portal", "clipboard_granted": False, "source": "monitor"}
 
-    def connect(self, enable_input: bool):
+    def connect(self, enable_input: bool, clipboard=False, source="monitor"):
         self._start()
-        return self._rpc("connect", input=bool(enable_input))
+        return self._rpc("connect", input=bool(enable_input), clipboard=clipboard, source=source)
+
+    def clipboard_read(self):
+        return self._rpc("clipboard_read")
+
+    def clipboard_write(self,text):
+        return self._rpc("clipboard_write", text=text)
+
+    def window_action(self,action):
+        return self._rpc("window_action", action=action)
 
     def screenshot(self, max_width=1280):
         return self._rpc("screenshot", max_width=max_width)

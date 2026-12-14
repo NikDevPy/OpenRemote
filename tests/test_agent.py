@@ -156,6 +156,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     "system_info", "probe_device", "list_devices", "list_workspaces",
                     "list_files", "read_text", "write_text", "replace_text",
                     "search_files", "host_metrics", "git_inspect", "service_status",
+                    "copy_file", "batch_query",
+                    "desktop_clipboard_read", "desktop_clipboard_write", "desktop_window_action",
                     "archive_list", "archive_create", "archive_extract",
                     "batch_read", "batch_edit", "make_directory", "git_change", "service_control",
                     "network_inventory", "gpu_metrics",
@@ -203,6 +205,12 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 unpacked = await session.call_tool("archive_extract", {"path": "test.zip", "destination": "extracted", "dry_run": False})
                 self.assertFalse(unpacked.isError, str(unpacked.content))
                 self.assertEqual(unpacked.structuredContent["files_written"], 1)
+                copied = await session.call_tool("copy_file", {"source_path": "roundtrip.txt", "target_path": "copied.txt"})
+                self.assertFalse(copied.isError, str(copied.content))
+                self.assertTrue(copied.structuredContent["completed"])
+                queried = await session.call_tool("batch_query", {"queries": [{"tool": "system_info"}, {"tool": "read_text", "arguments": {"path": "copied.txt"}}]})
+                self.assertFalse(queried.isError, str(queried.content))
+                self.assertEqual(queried.structuredContent["items"][1]["result"]["content"], "works")
                 net = await session.call_tool("network_inventory", {})
                 self.assertFalse(net.isError)
                 self.assertIn("interfaces", net.structuredContent)

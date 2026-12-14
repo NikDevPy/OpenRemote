@@ -7,6 +7,8 @@ close when the MCP process stops or when desktop_disconnect is invoked.
 from __future__ import annotations
 
 import base64
+import re
+import select
 import os
 import site
 from pathlib import Path
@@ -80,6 +82,13 @@ class DesktopPortal:
         self.native_size = None
         self.image_size = None
         self.input_granted = False
+        self.clipboard_granted = False
+        self.clipboard = None
+        self.clipboard_payload = None
+        self.clipboard_matches = []
+        self.session_match = None
+        self.clipboard_mimes = []
+        self.source = "monitor"
         self.last_use = 0.0
 
     def _setup(self):
@@ -95,6 +104,7 @@ class DesktopPortal:
                                   "/org/freedesktop/portal/desktop")
         self.remote = dbus.Interface(obj, "org.freedesktop.portal.RemoteDesktop")
         self.screencast = dbus.Interface(obj, "org.freedesktop.portal.ScreenCast")
+        self.clipboard = dbus.Interface(obj, "org.freedesktop.portal.Clipboard")
 
     def _request(self, iface, method: str, args: tuple, *, timeout: float = 50,
                  options: dict | None = None) -> dict:
@@ -140,11 +150,17 @@ class DesktopPortal:
         finally:
             match.remove()
 
-    def connect(self, enable_input: bool) -> dict:
+    def connect(self, enable_input: bool, clipboard=False, source="monitor") -> dict:
         dbus, gi = _system_dbus_gi()
         with self.lock:
+            if source not in {"monitor","window"}:
+                raise ValueError("Invalid source type")
             if self.session:
+                if source != self.source or (clipboard and not self.clipboard_granted) or (enable_input and not self.input_granted):
+                    raise PermissionError("Disconnect and request fresh portal consent")
                 return self.status()
+            if self.clipboard_matches or self.session_match is not None:
+                self.disconnect()
             self._setup()
             try:
                 created = self._request(
@@ -154,6 +170,18 @@ class DesktopPortal:
                     timeout=12,
                 )
                 self.session = str(created["session_handle"])
+                def closed(*args):
+                    self.session = self.stream = self.native_size = self.image_size = None
+                    self.input_granted = self.clipboard_granted = False
+                    self.clipboard_payload = None
+                    self.clipboard_mimes = []
+                    self.source = "monitor"
+                if self.session_match is not None:
+                    self.session_match.remove()
+                self.session_match = self.bus.add_signal_receiver(closed,
+                    signal_name="Closed", dbus_interface="org.freedesktop.portal.Session",
+                    bus_name="org.freedesktop.portal.Desktop", path=self.session)
+
                 self._request(
                     self.remote, "SelectDevices",
                     (dbus.ObjectPath(self.session),),
@@ -163,10 +191,14 @@ class DesktopPortal:
                 self._request(
                     self.screencast, "SelectSources",
                     (dbus.ObjectPath(self.session),),
-                    options={"types": dbus.UInt32(1), "multiple": dbus.Boolean(False),
+                    options={"types": dbus.UInt32(1 if source == "monitor" else 2), "multiple": dbus.Boolean(False),
                              "cursor_mode": dbus.UInt32(2)},
                     timeout=12,
                 )
+                if clipboard:
+                    self.clipboard.RequestClipboard(dbus.ObjectPath(self.session),
+                        dbus.Dictionary({},signature="sv"),timeout=5)
+                    self._watch_clipboard()
                 started = self._request(
                     self.remote, "Start", (dbus.ObjectPath(self.session), dbus.String("")),
                     timeout=55,
@@ -180,6 +212,8 @@ class DesktopPortal:
                 self.native_size = (int(native[0]), int(native[1]))
                 granted = int(started.get("devices", 0))
                 self.input_granted = (granted & 3) == 3 and enable_input
+                self.clipboard_granted = bool(clipboard and started.get("clipboard_enabled",False))
+                self.source = source
                 self.last_use = time.monotonic()
                 return self.status()
             except BaseException:
@@ -190,6 +224,8 @@ class DesktopPortal:
         return {
             "connected": bool(self.session and self.stream is not None),
             "input_granted": bool(self.input_granted),
+            "clipboard_granted": bool(self.clipboard_granted),
+            "source": self.source,
             "native_width": self.native_size[0] if self.native_size else 0,
             "native_height": self.native_size[1] if self.native_size else 0,
             "image_width": self.image_size[0] if self.image_size else 0,
@@ -198,6 +234,7 @@ class DesktopPortal:
         }
 
     def _require(self, *, input_required=False):
+        self.pump_events()
         if not self.session or self.stream is None:
             raise PermissionError("Сначала подтвердите desktop_connect в GNOME")
         if input_required and not self.input_granted:
@@ -358,6 +395,117 @@ class DesktopPortal:
                 self._keysym(keysym)
             return {"typed": len(text)}
 
+    def _watch_clipboard(self):
+        def changed(session, options):
+            if str(session) != self.session:
+                return
+            self.clipboard_mimes = [str(x) for x in options.get("mime_types",[])]
+            if not options.get("session_is_owner",False):
+                self.clipboard_payload = None
+        def transfer(session, mime, serial):
+            if str(session) != self.session:
+                return
+            success = False
+            try:
+                if not self.clipboard_granted or self.clipboard_payload is None or str(mime) not in self.TEXT_MIMES:
+                    return
+                fd = self.clipboard.SelectionWrite(session,serial,timeout=3).take()
+                try:
+                    os.set_blocking(fd,False)
+                    pending = self.clipboard_payload
+                    deadline=time.monotonic()+2
+                    while pending:
+                        left=deadline-time.monotonic()
+                        if left<=0 or not select.select([], [fd], [], left)[1]:
+                            raise TimeoutError("Clipboard transfer timeout")
+                        pending=pending[os.write(fd,pending):]
+                    success=True
+                finally:os.close(fd)
+            except Exception:
+                pass
+            finally:
+                try:self.clipboard.SelectionWriteDone(session,serial,success,timeout=3)
+                except Exception:pass
+        for signal, callback in [("SelectionOwnerChanged",changed),("SelectionTransfer",transfer)]:
+            self.clipboard_matches.append(self.bus.add_signal_receiver(callback,
+                signal_name=signal,dbus_interface="org.freedesktop.portal.Clipboard",
+                bus_name="org.freedesktop.portal.Desktop"))
+
+    TEXT_MIMES=("text/plain;charset=utf-8","text/plain","UTF8_STRING")
+    MAX_CLIPBOARD=4096
+
+    def _require_clipboard(self,write=False):
+        self._require(input_required=write)
+        if not self.clipboard_granted:
+            raise PermissionError("Clipboard requires separate portal consent")
+
+    def clipboard_read(self):
+        with self.lock:
+            self._require_clipboard()
+            if self.clipboard_payload is not None:
+                return {"text":self.clipboard_payload.decode("utf-8"),"size":len(self.clipboard_payload)}
+            dbus,gi=_system_dbus_gi()
+            mime=next((x for x in self.TEXT_MIMES if x in self.clipboard_mimes),None)
+            if mime is None:
+                raise ValueError("No advertised plain-text clipboard selection")
+            fd=self.clipboard.SelectionRead(dbus.ObjectPath(self.session),mime,timeout=3).take()
+            try:
+                os.set_blocking(fd,False)
+                data=bytearray()
+                deadline=time.monotonic()+3
+                while True:
+                    left=deadline-time.monotonic()
+                    if left<=0 or not select.select([fd],[],[],left)[0]:
+                        raise TimeoutError("Clipboard read timeout")
+                    part=os.read(fd,min(4096,self.MAX_CLIPBOARD+1-len(data)))
+                    if not part:break
+                    data.extend(part)
+                    if len(data)>self.MAX_CLIPBOARD:
+                        raise ValueError("Clipboard text exceeds 4096 bytes")
+                return {"text":data.decode("utf-8"),"size":len(data)}
+            finally:os.close(fd)
+
+    def clipboard_write(self,text):
+        with self.lock:
+            self._require_clipboard(write=True)
+            if not isinstance(text,str) or len(text.encode("utf-8"))>self.MAX_CLIPBOARD or "\x00" in text:
+                raise ValueError("Clipboard accepts up to 4096 UTF-8 bytes")
+            dbus,gi=_system_dbus_gi()
+            self.clipboard_payload=text.encode("utf-8")
+            try:
+                self.clipboard.SetSelection(dbus.ObjectPath(self.session),dbus.Dictionary(
+                    {"mime_types":dbus.Array(self.TEXT_MIMES,signature="s")},signature="sv"),timeout=3)
+            except Exception:
+                self.clipboard_payload=None
+                raise
+            return {"written":len(text.encode("utf-8"))}
+
+    def window_action(self,action):
+        # Fixed GNOME shortcuts through the consented input session.
+        shortcuts={"cycle":(0xffe9,0xff09),"toggle_maximize":(0xffe9,0xffc7),
+                   "minimize":(0xffeb,ord("h")),"close":(0xffe9,0xffc1)}
+        with self.lock:
+            self._require(input_required=True)
+            if action not in shortcuts:
+                raise ValueError("Unknown window action")
+            dbus,gi=_system_dbus_gi()
+            mod,key=shortcuts[action]
+            def event(sym,state):
+                self.remote.NotifyKeyboardKeysym(dbus.ObjectPath(self.session),
+                    dbus.Dictionary({},signature="sv"),dbus.Int32(sym),dbus.UInt32(state))
+            event(mod,1)
+            try:self._keysym(key)
+            finally:event(mod,0)
+            return {"action":action,"sent":True}
+
+    def pump_events(self):
+        if self.bus is not None:
+            from gi.repository import GLib
+            context=GLib.MainContext.default()
+            for _ in range(32):
+                if not context.pending():break
+                context.iteration(False)
+
     def disconnect(self) -> dict:
         with self.lock:
             if self.session and self.bus:
@@ -369,6 +517,18 @@ class DesktopPortal:
                     pass
             self.session = self.stream = self.native_size = self.image_size = None
             self.input_granted = False
+            self.clipboard_granted = False
+            self.clipboard_payload = None
+            self.clipboard_mimes = []
+            self.source = "monitor"
+            for match in self.clipboard_matches:
+                try:match.remove()
+                except Exception:pass
+            self.clipboard_matches.clear()
+            if self.session_match is not None:
+                try:self.session_match.remove()
+                except Exception:pass
+                self.session_match = None
             return {"disconnected": True}
 
 def serve(socket_path: str):
@@ -380,7 +540,7 @@ def serve(socket_path: str):
 
     target = Path(socket_path)
     runtime = Path(f"/run/user/{os.getuid()}")
-    if target.parent != runtime or target.name != "openremote-desktop.sock":
+    if target.parent != runtime or not re.fullmatch(r"openremote-desktop(?:-[0-9a-f]{24})?\.sock",target.name):
         raise ValueError("Сокет допускается только в XDG_RUNTIME_DIR пользователя")
     if target.exists() or target.is_symlink():
         if target.is_symlink() or target.stat().st_uid != os.getuid() or not target.is_socket():
@@ -398,11 +558,12 @@ def serve(socket_path: str):
     server.bind(str(target))
     os.chmod(target, 0o600)
     server.listen(4)
-    server.settimeout(4)
+    server.settimeout(.1)
     last_request = time.monotonic()
     close_now = False
     try:
         while not close_now and time.monotonic() - last_request < 900:
+            portal.pump_events()
             try:
                 connection, _ = server.accept()
             except socket.timeout:
@@ -414,19 +575,27 @@ def serve(socket_path: str):
                 if uid != os.getuid():
                     continue
                 payload = b""
-                while b"\n" not in payload and len(payload) < 8192:
+                while b"\n" not in payload and len(payload) <= 32768:
                     part = connection.recv(4096)
                     if not part:
                         break
                     payload += part
                 last_request = time.monotonic()
                 try:
+                    if len(payload)>32768 or b"\n" not in payload:
+                        raise ValueError("Invalid desktop request length")
                     request = json.loads(payload.decode().split("\n")[0])
                     operation = request.get("op")
                     if operation == "status":
                         result = portal.status()
                     elif operation == "connect":
-                        result = portal.connect(bool(request.get("input", False)))
+                        result = portal.connect(bool(request.get("input", False)),bool(request.get("clipboard",False)),request.get("source","monitor"))
+                    elif operation == "clipboard_read":
+                        result = portal.clipboard_read()
+                    elif operation == "clipboard_write":
+                        result = portal.clipboard_write(request["text"])
+                    elif operation == "window_action":
+                        result = portal.window_action(request["action"])
                     elif operation == "screenshot":
                         result = portal.screenshot(request.get("max_width", 1280))
                     elif operation == "click":

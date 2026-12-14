@@ -37,7 +37,7 @@ class Agent:
         self.checkpoints = Checkpoints(config.state, self.coordinator)
         self.transfers = Transfers(config.state, self._file_area)
         self._executions = asyncio.Semaphore(1)
-        self.desktop = DesktopClient()
+        self.desktop = DesktopClient(config.state)
 
     def close(self) -> None:
         # Desktop portal worker is owner-scoped and may serve another live chat.
@@ -61,18 +61,30 @@ class Agent:
             "backend": "disabled", "native_width": 0, "native_height": 0,
             "image_width": 0, "image_height": 0,
         }
+        result.setdefault("clipboard_granted", False)
+        result.setdefault("source", "monitor")
         result["desktop_enabled"] = self.config.desktop_enabled
         result["desktop_input_enabled"] = self.config.desktop_input_enabled
         result["operation_id"] = self.audit.record("desktop_status", "ok", started)
         return result
 
-    def desktop_connect(self, device_id: str | None = None) -> dict:
+    def desktop_connect(self, device_id: str | None = None, clipboard: bool = False,
+                        source: str = "monitor") -> dict:
         started = self._desktop_guard("desktop_connect", device_id)
+        if clipboard and not self.config.desktop_clipboard_enabled:
+            raise PermissionError("Clipboard is not enabled by device owner")
+        if source not in {"monitor","window"}:
+            raise ValueError("Invalid portal source")
         try:
-            result = self.desktop.connect(self.config.desktop_input_enabled)
+            if clipboard or source != "monitor":
+                result = self.desktop.connect(self.config.desktop_input_enabled, clipboard=clipboard, source=source)
+            else:
+                result = self.desktop.connect(self.config.desktop_input_enabled)
         except Exception:
             self.audit.record("desktop_connect", "denied", started)
             raise
+        result.setdefault("clipboard_granted", False)
+        result.setdefault("source", "monitor")
         result["operation_id"] = self.audit.record("desktop_connect", "ok", started)
         return result
 
@@ -121,6 +133,30 @@ class Agent:
         started = self._desktop_guard("desktop_type_text", device_id, input_required=True)
         result = self.desktop.type_text(text)
         result["operation_id"] = self.audit.record("desktop_type_text", "ok", started)
+        return result
+
+    def _clipboard_guard(self, op, device_id, write=False):
+        started = self._desktop_guard(op,device_id,input_required=write)
+        if not self.config.desktop_clipboard_enabled:
+            raise PermissionError("Clipboard is not enabled by device owner")
+        return started
+
+    def desktop_clipboard_read(self, device_id: str | None = None) -> dict:
+        started=self._clipboard_guard("desktop_clipboard_read",device_id)
+        result=self.desktop.clipboard_read()
+        result["operation_id"]=self.audit.record("desktop_clipboard_read","ok",started)
+        return result
+
+    def desktop_clipboard_write(self, text: str, device_id: str | None = None) -> dict:
+        started=self._clipboard_guard("desktop_clipboard_write",device_id,write=True)
+        result=self.desktop.clipboard_write(text)
+        result["operation_id"]=self.audit.record("desktop_clipboard_write","ok",started)
+        return result
+
+    def desktop_window_action(self, action: str, device_id: str | None = None) -> dict:
+        started=self._desktop_guard("desktop_window_action",device_id,input_required=True)
+        result=self.desktop.window_action(action)
+        result["operation_id"]=self.audit.record("desktop_window_action","ok",started)
         return result
 
     def desktop_disconnect(self, device_id: str | None = None) -> dict:

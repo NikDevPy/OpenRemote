@@ -95,6 +95,7 @@ class Config:
     desktop_enabled: bool = False
     desktop_input_enabled: bool = False
     terminal_enabled: bool = False
+    desktop_clipboard_enabled: bool = False
     git_write_enabled: bool = False
     user_service_units: tuple[str, ...] = ()
 
@@ -107,6 +108,10 @@ class Config:
             raise ValueError("ad_hoc_enabled должен быть bool")
         if type(self.desktop_enabled) is not bool or type(self.desktop_input_enabled) is not bool:
             raise ValueError("desktop_enabled/desktop_input_enabled должны быть bool")
+        if type(self.desktop_clipboard_enabled) is not bool:
+            raise ValueError("desktop_clipboard_enabled must be bool")
+        if self.desktop_clipboard_enabled and not self.desktop_enabled:
+            raise ValueError("Clipboard requires desktop_enabled")
         if type(self.terminal_enabled) is not bool:
             raise ValueError("terminal_enabled must be bool")
         if type(self.git_write_enabled) is not bool:
@@ -141,7 +146,7 @@ def load_config(path: Path) -> Config:
     if not path.is_file() or path.is_symlink() or st.st_uid != os.getuid() or st.st_mode & 0o022:
         raise ValueError("Конфигурация должна принадлежать пользователю и не допускать чужой записи")
     data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or set(data) - {"device_id", "root", "state", "role", "commands", "peers", "workspaces", "ad_hoc_enabled", "desktop_enabled", "desktop_input_enabled", "terminal_enabled", "git_write_enabled", "user_service_units"}:
+    if not isinstance(data, dict) or set(data) - {"device_id", "root", "state", "role", "commands", "peers", "workspaces", "ad_hoc_enabled", "desktop_enabled", "desktop_input_enabled", "terminal_enabled", "desktop_clipboard_enabled", "git_write_enabled", "user_service_units"}:
         raise ValueError("Неизвестные ключи конфигурации")
     entries = data.get("commands", {})
     if not isinstance(entries, dict):
@@ -184,6 +189,7 @@ def load_config(path: Path) -> Config:
         desktop_enabled=data.get("desktop_enabled", False),
         desktop_input_enabled=data.get("desktop_input_enabled", False),
         terminal_enabled=data.get("terminal_enabled", False),
+        desktop_clipboard_enabled=data.get("desktop_clipboard_enabled", False),
         git_write_enabled=data.get("git_write_enabled", False),
         user_service_units=tuple(units),
     )

@@ -81,6 +81,19 @@ class HardwareResult(TypedDict):
     serial: list[dict]
     operation_id: str
 
+class CopyFileResult(TypedDict):
+    completed: bool
+    size: int
+    sha256: str
+    source_device: str
+    target_device: str
+    operation_id: str
+
+class BatchQueryResult(TypedDict):
+    items: list[dict]
+    output_bytes: int
+    operation_id: str
+
 class ArchiveListResult(TypedDict):
     entries: list[dict]
     expanded_bytes: int
@@ -292,9 +305,25 @@ class JobCancelResult(TypedDict):
     signal_sent: bool
     operation_id: str
 
+class DesktopClipboardReadResult(TypedDict):
+    text: str
+    size: int
+    operation_id: str
+
+class DesktopClipboardWriteResult(TypedDict):
+    written: int
+    operation_id: str
+
+class DesktopWindowActionResult(TypedDict):
+    action: str
+    sent: bool
+    operation_id: str
+
 class DesktopStatusResult(TypedDict):
     connected: bool
     input_granted: bool
+    clipboard_granted: bool
+    source: str
     native_width: int
     native_height: int
     image_width: int
@@ -374,6 +403,8 @@ class Server:
         # Назначение команды задаётся локальной политикой и может быть необратимым.
         command_write = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
         self.mcp.tool(annotations=read)(self.system_info)
+        self.mcp.tool(annotations=replace_write)(self.copy_file)
+        self.mcp.tool(annotations=read)(self.batch_query)
         self.mcp.tool(annotations=read)(self.archive_list)
         self.mcp.tool(annotations=write)(self.archive_create)
         self.mcp.tool(annotations=write)(self.archive_extract)
@@ -428,6 +459,9 @@ class Server:
         self.mcp.tool(annotations=write)(self.cancel_upload)
         self.mcp.tool(annotations=read)(self.audit_tail)
         self.mcp.tool(annotations=read)(self.desktop_status)
+        self.mcp.tool(annotations=read)(self.desktop_clipboard_read)
+        self.mcp.tool(annotations=command_write)(self.desktop_clipboard_write)
+        self.mcp.tool(annotations=command_write)(self.desktop_window_action)
         self.mcp.tool(annotations=write)(self.desktop_connect)
         self.mcp.tool(annotations=read)(self.desktop_screenshot)
         self.mcp.tool(annotations=command_write)(self.desktop_click)
@@ -478,6 +512,20 @@ class Server:
     async def terminal_purge(self, terminal_id: str, device_id: str | None = None) -> TerminalPurgeResult:
         """Remove retained output/state of a finished PTY. Cannot purge active sessions."""
         return await self.router.call("terminal_purge", {"terminal_id":terminal_id}, device_id)
+
+    async def copy_file(self, source_path: str, target_path: str,
+                        source_device: str | None = None, target_device: str | None = None,
+                        source_workspace: str = "sandbox", target_workspace: str = "sandbox",
+                        expected_existing_sha256: str | None = None) -> CopyFileResult:
+        """Copy a file directly between registered devices/workspaces, without exposing bytes to chat. Up to 4 MiB, SHA-256 verified. Replacement requires the previous target hash. Operator role required."""
+        from .gateway_ops import GatewayOperations
+        return await GatewayOperations(self.router).copy_file(source_device,source_workspace,
+            source_path,target_device,target_workspace,target_path,expected_existing_sha256)
+
+    async def batch_query(self, queries: list[dict]) -> BatchQueryResult:
+        """Run up to 12 explicit allowlisted read-only queries across registered devices. Each query has tool, optional device_id and arguments. Individual status, bounded output. No commands or mutations."""
+        from .gateway_ops import GatewayOperations
+        return await GatewayOperations(self.router).batch_query(queries)
 
     async def archive_list(self, path: str, workspace: str = "sandbox",
                            device_id: str | None = None) -> ArchiveListResult:
@@ -719,11 +767,33 @@ class Server:
 
     async def desktop_status(self, device_id: str | None = None) -> DesktopStatusResult:
         """Состояние разрешённой графической сессии; требуется admin."""
-        return await self.router.call("desktop_status", {}, device_id)
+        result = await self.router.call("desktop_status", {}, device_id)
+        result.setdefault("clipboard_granted", False)
+        result.setdefault("source", "monitor")
+        return result
 
-    async def desktop_connect(self, device_id: str | None = None) -> DesktopStatusResult:
-        """Открой подтверждение GNOME для захвата экрана/управления. Доступ разрешается локальным пользователем."""
-        return await self.router.call("desktop_connect", {}, device_id)
+    async def desktop_connect(self, device_id: str | None = None, clipboard: bool = False,
+                              source: str = "monitor") -> DesktopStatusResult:
+        """Request native portal consent for monitor or user-selected window. Clipboard is opt-in and requires additional owner configuration."""
+        args = {}
+        if clipboard: args["clipboard"] = True
+        if source != "monitor": args["source"] = source
+        result = await self.router.call("desktop_connect", args, device_id)
+        result.setdefault("clipboard_granted", False)
+        result.setdefault("source", "monitor")
+        return result
+
+    async def desktop_clipboard_read(self, device_id: str | None = None) -> DesktopClipboardReadResult:
+        """Read up to 4096 UTF-8 bytes only from an explicitly consented clipboard session. Sensitive user data: read only when needed."""
+        return await self.router.call("desktop_clipboard_read", {}, device_id)
+
+    async def desktop_clipboard_write(self, text: str, device_id: str | None = None) -> DesktopClipboardWriteResult:
+        """Replace clipboard text through a consented input session. Up to 4096 UTF-8 bytes."""
+        return await self.router.call("desktop_clipboard_write", {"text":text}, device_id)
+
+    async def desktop_window_action(self, action: str, device_id: str | None = None) -> DesktopWindowActionResult:
+        """Send a GNOME shortcut (cycle, toggle_maximize, minimize, close) via consented input. Acts on focused window; verify visually, no direct window IDs."""
+        return await self.router.call("desktop_window_action", {"action":action}, device_id)
 
     async def desktop_screenshot(self, max_width: int = 1280,
                                  device_id: str | None = None) -> DesktopScreenshotResult:
@@ -842,6 +912,7 @@ def main() -> None:
                 "workspaces": sorted(config.workspaces),
                 "ad_hoc_enabled": config.ad_hoc_enabled,
                 "terminal_enabled": config.terminal_enabled,
+                "desktop_clipboard_enabled": config.desktop_clipboard_enabled,
                 "git_write_enabled": config.git_write_enabled,
                 "user_service_units": list(config.user_service_units),
                 "ready": True
