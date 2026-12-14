@@ -145,13 +145,14 @@ class MainWindow(QMainWindow):
         ("activity_title", "activity_subtitle"),
         ("transfers_title", "transfers_subtitle"),
         ("settings_title", "settings_subtitle"),
+        ("engineering_title", "engineering_subtitle"),
     )
 
     def __init__(self, backend: Backend, instance_server=None):
         super().__init__()
         self.backend = backend
         self.instance_server = instance_server
-        self.prefs = QSettings("OpenRemote", "ControlCenter")
+        self.prefs = QSettings("OpenRemote", "ControlCenter-Secondary" if backend.config_path.parent.name=="openremote-agent-secondary" else "ControlCenter")
         preferred = str(self.prefs.value("language", "ru"))
         self.language = preferred if preferred in LANGUAGES else "ru"
         self.dark = self.prefs.value("dark", False, type=bool)
@@ -211,7 +212,7 @@ class MainWindow(QMainWindow):
         nav.addSpacing(42)
 
         self.nav_buttons = []
-        for i, glyph in enumerate(("monitor", "jobs", "transfers", "settings")):
+        for i, glyph in enumerate(("monitor", "jobs", "transfers", "settings", "monitor")):
             button = QPushButton()
             button.setObjectName("nav")
             button.setProperty("glyph", glyph)
@@ -256,7 +257,7 @@ class MainWindow(QMainWindow):
         self.page_layouts = []
         self.page_headings = []
         self.scrollers = []
-        for _ in range(4):
+        for _ in range(5):
             page = QWidget()
             page.setObjectName("page")
             page_layout = QVBoxLayout(page)
@@ -299,7 +300,7 @@ class MainWindow(QMainWindow):
         self._retranslate_static()
 
     def _retranslate_static(self):
-        names = ("devices_nav", "activity_nav", "transfers_nav", "settings_nav")
+        names = ("devices_nav", "activity_nav", "transfers_nav", "settings_nav", "engineering_nav")
         for i, name in enumerate(names):
             glyph = self.nav_buttons[i].property("glyph")
             self.nav_buttons[i].setText("  " + self.tr(name))
@@ -385,7 +386,7 @@ class MainWindow(QMainWindow):
         for i, button in enumerate(self.nav_buttons):
             button.setChecked(i == index)
             c = THEMES["dark" if self.dark else "light"]
-            button.setIcon(vector_icon(("monitor", "jobs", "transfers", "settings")[i],
+            button.setIcon(vector_icon(("monitor", "jobs", "transfers", "settings", "monitor")[i],
                                        c["accent"] if i == index else c["muted"], 23))
             button.setIconSize(QSize(23,23))
         self.render_pages()
@@ -489,7 +490,7 @@ class MainWindow(QMainWindow):
             QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
                 background: transparent; border: none; }}
         """)
-        icons = ("monitor", "jobs", "transfers", "settings")
+        icons = ("monitor", "jobs", "transfers", "settings", "monitor")
         for i, button in enumerate(self.nav_buttons):
             button.setIcon(vector_icon(icons[i], c["accent"] if button.isChecked()
                                       else c["muted"], 23))
@@ -585,8 +586,10 @@ class MainWindow(QMainWindow):
             self._jobs(self._snapshot)
         elif index == 2:
             self._transfers(self._snapshot)
-        else:
+        elif index == 3:
             self._settings(self._snapshot)
+        else:
+            self._engineering(self._snapshot)
 
     def _status_pill(self, state: str, title: str, object_name: str):
         c = THEMES["dark" if self.dark else "light"]
@@ -754,6 +757,40 @@ class MainWindow(QMainWindow):
             body.addWidget(pane)
         body.addWidget(text_label(self.tr("uploads_remote_note"), "micro"))
 
+    def _engineering(self, s):
+        body = self.page_layouts[4]
+        pane, layout = card(self.tr("profile_status"))
+        profiles = s.get("profiles") or [{"device_id":s["local_id"],"role":s["role"],
+                                         "selected":True,"ready":s["tunnel_ready"]}]
+        for profile in profiles:
+            label = profile.get("name",profile["device_id"])
+            role = profile["role"]
+            status = self.tr("tunnel_ready" if profile["ready"] else "tunnel_offline")
+            selected = " • "+self.tr("selected_profile") if profile["selected"] else ""
+            layout.addWidget(text_label(f"{label} · {role} · {status}{selected}"))
+        body.addWidget(pane)
+        pane, layout = card(self.tr("policy_status"))
+        for key, enabled in s.get("policy",{}).items():
+            line = QHBoxLayout()
+            line.addWidget(text_label(self.tr("feature_"+key)),1)
+            line.addWidget(text_label(self.tr("policy_on" if enabled else "policy_off"),"muted"))
+            layout.addLayout(line)
+        layout.addWidget(text_label(self.tr("policy_note"),"micro"))
+        body.addWidget(pane)
+        for key, title, id_key in (("terminals","terminals_status","terminal_id"),
+                                    ("privileged","privileged_status","request_id")):
+            pane,layout=card(self.tr(title))
+            records=s.get(key,[])
+            if not records:
+                layout.addWidget(text_label(self.tr("records_empty"),"muted"))
+            for entry in records:
+                label=str(entry.get(id_key) or "")[:12]
+                state=str(entry.get("state") or "unknown")[:40]
+                action=str(entry.get("action") or entry.get("resource") or "")[:60]
+                layout.addWidget(text_label(f"{label} · {state} · {action}"))
+            body.addWidget(pane)
+        body.addWidget(text_label(self.tr("engineering_note"),"micro"))
+
     def _section_header(self, key: str, glyph: str):
         c = THEMES["dark" if self.dark else "light"]
         row = QHBoxLayout()
@@ -799,7 +836,7 @@ class MainWindow(QMainWindow):
         autostart = QCheckBox(self.tr("startup"))
         autostart.setObjectName("autostartToggle")
         autostart.setChecked(autostart_enabled())
-        autostart.setEnabled(launcher_installed())
+        autostart.setEnabled(launcher_installed() and self.backend.config_path.parent.name!="openremote-agent-secondary")
         autostart.setMinimumHeight(29)
         autostart.toggled.connect(self._startup_change)
         layout.addWidget(autostart)
@@ -870,6 +907,8 @@ class MainWindow(QMainWindow):
         self.set_theme()
 
     def _startup_change(self, enabled: bool):
+        if self.backend.config_path.parent.name=="openremote-agent-secondary":
+            return
         try:
             set_autostart(bool(enabled))
         except (OSError, ValueError, PermissionError):
@@ -917,7 +956,12 @@ def discover_config(explicit: Path | None = None,
     base = (home or Path.home()) / ".config" / "openremote-agent"
     default = base / "agent.json"
     if default.is_file() and not default.is_symlink():
-        return default
+        try:
+            from openremote_agent.config import load_config
+            load_config(default)
+            return default
+        except (OSError,ValueError,TypeError,KeyError):
+            pass
     local_name = host or socket.gethostname()
     local_name = local_name.split(".", 1)[0]
     named = base / (local_name + ".json")
@@ -937,11 +981,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="OpenRemote Control Center (optional GUI)")
     parser.add_argument("--config", type=Path, default=None,
                         help="Private agent config (auto-detects hostname.json when omitted)")
-    parser.add_argument("--health-url", default="http://127.0.0.1:18767/readyz")
+    parser.add_argument("--health-url", default=None)
     parser.add_argument("--screenshot", type=Path, default=None,
                         help="Offscreen UI screenshot and exit")
-    parser.add_argument("--page", type=int, choices=range(4), default=0,
-                        help="For UI testing: dashboard page index 0–3")
+    parser.add_argument("--page", type=int, choices=range(5), default=0,
+                        help="For UI testing: dashboard page index 0–4")
     parser.add_argument("--language", choices=LANGUAGES, default=None,
                         help="Override interface language for this session")
     parser.add_argument("--dark", action="store_true", help="Use dark dashboard theme")
@@ -952,6 +996,9 @@ def main(argv=None):
     parser.add_argument("--wizard-step", type=int, choices=range(6), default=0)
     args = parser.parse_args(argv)
     args.config = discover_config(args.config)
+    if args.health_url is None:
+        port = 18768 if args.config.parent.name=="openremote-agent-secondary" else 18767
+        args.health_url = f"http://127.0.0.1:{port}/readyz"
     app = QApplication(sys.argv[:1])
     app.setApplicationName("OpenRemote")
     app.setDesktopFileName("openremote-control-center")
@@ -962,7 +1009,8 @@ def main(argv=None):
     server, instance_lock = None, None
     if not testing_screenshot:
         import getpass
-        server, instance_lock = _single_instance("openremote-gui-" + getpass.getuser())
+        suffix = "-secondary" if args.config.parent.name=="openremote-agent-secondary" else ""
+        server, instance_lock = _single_instance("openremote-gui-" + getpass.getuser() + suffix)
         if server is None:
             return 0
 

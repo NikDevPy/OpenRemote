@@ -47,6 +47,37 @@ def _memory() -> str:
         return "Unavailable"
 
 
+def _state_records(folder: Path, pattern: str, keys: tuple[str, ...]) -> list[dict]:
+    """Local metadata only; never read logs, input, credentials or command argv."""
+    if not folder.is_dir() or folder.is_symlink():
+        return []
+    result = []
+    for path in sorted(folder.glob(pattern))[:32]:
+        try:
+            if path.parent.is_symlink():
+                continue
+            data = _read(path)
+            result.append({k: data.get(k) for k in keys})
+        except (OSError, ValueError, TypeError):
+            continue
+    return result
+
+
+def _policy(config) -> dict:
+    return {"ad_hoc": config.ad_hoc_enabled,
+            "desktop": config.desktop_enabled,
+            "desktop_input": config.desktop_input_enabled,
+            "clipboard": config.desktop_clipboard_enabled,
+            "terminal": config.terminal_enabled,
+            "git_write": config.git_write_enabled,
+            "user_services": bool(config.user_service_units),
+            "privileged": config.privileged_enabled,
+            "serial": bool(config.serial_ports) and config.terminal_enabled,
+            "journal": bool(config.journal_units),
+            "docker": config.docker_enabled,
+            "debugger": bool(config.debug_commands) and config.terminal_enabled}
+
+
 class Backend:
     def __init__(self, config_path: Path, health_url: str = "http://127.0.0.1:18767/readyz"):
         self.config_path = Path(config_path).expanduser().absolute()
@@ -103,17 +134,50 @@ class Backend:
             load = f"{os.getloadavg()[0]:.2f} / {os.cpu_count() or 1} cores"
         except OSError:
             load = "Unavailable"
+        terminals = _state_records(state / "terminals", "*/status.json",
+                                    ("terminal_id","state","exit_code","resource"))
+        privileged = _state_records(state / "privileged", "*.json",
+                                     ("request_id","action","state","exit_code","expires_at"))
+        profiles = []
+        current_ready = _health(self.health_url)
+        conventional = Path.home()/".config"
+        # Only the two conventional profiles, never scan arbitrary config files.
+        for name, port in (("openremote-agent",18767),("openremote-agent-secondary",18768)):
+            path = conventional/name/"agent.json"
+            if name=="openremote-agent":
+                import socket
+                named = path.with_name(socket.gethostname().split(".",1)[0]+".json")
+                # The live installation can use a hostname-specific profile.
+                if named.is_file() and not named.is_symlink():
+                    path=named
+            if self.config_path.parent not in (conventional/"openremote-agent",conventional/"openremote-agent-secondary"):
+                continue
+            if not path.is_file() or path.is_symlink():
+                continue
+            try:
+                profile = load_config(path)
+                profiles.append({"name":name,"device_id":profile.device_id,
+                    "role":profile.role,"selected":path==self.config_path,
+                    "ready": current_ready if path==self.config_path else _health(f"http://127.0.0.1:{port}/readyz"),
+                    "policy":_policy(profile)})
+            except (OSError,ValueError,TypeError):
+                profiles.append({"name":name,"device_id":"Unavailable","role":"unknown",
+                    "selected":path==self.config_path,"ready":False,"policy":{}})
         return {
             "local_id": config.device_id,
             "role": config.role,
             "ad_hoc": config.ad_hoc_enabled,
             "peers": sorted(config.peers),
             "workspaces": len(config.workspaces) + 1,
-            "tunnel_ready": _health(self.health_url),
+            "tunnel_ready": current_ready,
             "load": load,
             "memory": _memory(),
             "jobs": jobs,
             "uploads": uploads,
+            "profiles": profiles,
+            "policy": _policy(config),
+            "terminals": terminals,
+            "privileged": privileged,
             "timestamp": time.time(),
         }
 

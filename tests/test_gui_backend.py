@@ -64,6 +64,20 @@ class GuiBackendTests(unittest.TestCase):
         self.assertNotIn("secret-do-not-display", json.dumps(snapshot))
         self.assertNotIn("argv", json.dumps(snapshot))
 
+    def test_engineering_metadata_is_filtered(self):
+        terminal=self.state/"terminals"/("a"*32)
+        terminal.mkdir(parents=True)
+        (terminal/"status.json").write_text(json.dumps({"terminal_id":"a"*32,"state":"running","argv":["secret"],"text":"secret"}))
+        requests=self.state/"privileged"
+        requests.mkdir()
+        (requests/("b"*32+".json")).write_text(json.dumps({"request_id":"b"*32,"state":"reviewing","action":"diagnostic","argv":["secret"]}))
+        with patch("openremote_gui.backend._health",return_value=False):
+            snapshot=self.backend.snapshot()
+        self.assertFalse(snapshot["policy"]["privileged"])
+        self.assertEqual(snapshot["terminals"][0]["state"],"running")
+        self.assertEqual(snapshot["privileged"][0]["state"],"reviewing")
+        self.assertNotIn("secret",json.dumps(snapshot))
+
     def test_remote_probe_only_for_configured_devices(self):
         with self.assertRaises(ValueError):
             self.backend.probe_peer("unregistered")

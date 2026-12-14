@@ -47,6 +47,8 @@ class GuiOffscreenTests(unittest.TestCase):
         actual = config_dir / "terra.json"
         actual.write_text("{}")
         self.assertEqual(discover_config(home=base, host="terra"), actual)
+        (config_dir/"agent.json").write_text("invalid json")
+        self.assertEqual(discover_config(home=base, host="terra"), actual)
         # Caller-specified config always wins.
         self.assertEqual(discover_config(explicit=older, home=base, host="terra"), older)
 
@@ -170,7 +172,7 @@ class GuiOffscreenTests(unittest.TestCase):
             snap = window.backend.snapshot()
             window._snapshot = snap
             window.render_pages()
-            self.assertEqual(window.pages.count(), 4)
+            self.assertEqual(window.pages.count(), 5)
             self.assertTrue(window.nav_buttons[0].isChecked())
             window.show_page(1)
             self.assertTrue(window.nav_buttons[1].isChecked())
@@ -178,6 +180,9 @@ class GuiOffscreenTests(unittest.TestCase):
             window.set_theme()
             self.assertTrue(window.dark)
             self.assertEqual(window.pages.currentIndex(), 1)
+            window.show_page(4)
+            self.assertTrue(window.nav_buttons[4].isChecked())
+            self.assertGreater(window.page_layouts[4].count(), 3)
             window.show()
             self.app.processEvents()
             self.assertTrue(window.isVisible())
