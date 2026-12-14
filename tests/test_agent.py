@@ -155,6 +155,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(set(tools), {
                     "system_info", "probe_device", "list_devices", "list_workspaces",
                     "list_files", "read_text", "write_text", "replace_text",
+                    "search_files", "host_metrics", "git_inspect", "service_status",
                     "execute_command", "run_argv", "preview_command", "audit_tail",
                     "start_job", "job_status", "list_jobs", "job_output", "job_snapshot",
                     "task_checkpoint", "task_resume", "list_tasks", "cancel_job", "purge_job",
@@ -177,6 +178,12 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 result = await session.call_tool("read_text", {"path": "roundtrip.txt"})
                 self.assertFalse(result.isError, str(result.content))
                 self.assertIn("works", str(result.content))
+                found = await session.call_tool("search_files", {"query": "works"})
+                self.assertFalse(found.isError, str(found.content))
+                self.assertEqual(found.structuredContent["matches"][0]["path"], "roundtrip.txt")
+                metrics = await session.call_tool("host_metrics", {})
+                self.assertFalse(metrics.isError)
+                self.assertGreater(metrics.structuredContent["cpu_count"], 0)
                 result = await session.call_tool("execute_command", {"command_id": "python-version"})
                 self.assertEqual(result.structuredContent["exit_code"], 0)
                 denied = await session.call_tool("execute_command", {"command_id": "not-allowed"})

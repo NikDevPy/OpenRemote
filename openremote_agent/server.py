@@ -36,6 +36,22 @@ class ListResult(TypedDict):
     truncated: bool
     operation_id: str
 
+class SearchResult(TypedDict):
+    matches: list[dict]
+    scanned: int
+    bytes_read: int
+    truncated: bool
+    operation_id: str
+
+class HostMetricsResult(TypedDict):
+    device_id: str
+    cpu_count: int | None
+    load_avg: list[float]
+    uptime_seconds: float
+    memory_bytes: dict[str, int]
+    disk_bytes: dict[str, int]
+    operation_id: str
+
 class ReadResult(TypedDict):
     content: str
     size: int
@@ -270,11 +286,15 @@ class Server:
         # Назначение команды задаётся локальной политикой и может быть необратимым.
         command_write = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
         self.mcp.tool(annotations=read)(self.system_info)
+        self.mcp.tool(annotations=read)(self.host_metrics)
+        self.mcp.tool(annotations=read)(self.git_inspect)
+        self.mcp.tool(annotations=read)(self.service_status)
         self.mcp.tool(annotations=read)(self.probe_device)
         self.mcp.tool(annotations=read)(self.list_devices)
         self.mcp.tool(annotations=read)(self.list_workspaces)
         self.mcp.tool(annotations=read)(self.list_files)
         self.mcp.tool(annotations=read)(self.read_text)
+        self.mcp.tool(annotations=read)(self.search_files)
         self.mcp.tool(annotations=write)(self.write_text)
         self.mcp.tool(annotations=replace_write)(self.replace_text)
         self.mcp.tool(annotations=read)(self.preview_command)
@@ -309,6 +329,20 @@ class Server:
         self.mcp.tool(annotations=command_write)(self.desktop_type_text)
         self.mcp.tool(annotations=write)(self.desktop_disconnect)
 
+    async def host_metrics(self, workspace: str = "sandbox", device_id: str | None = None) -> HostMetricsResult:
+        """CPU count, load, memory, uptime and workspace disk usage."""
+        return await self.router.call("host_metrics", {"workspace": workspace}, device_id)
+
+    async def git_inspect(self, path: str = ".", mode: str = "status", workspace: str = "sandbox",
+                          device_id: str | None = None) -> CommandResult:
+        """Fixed Git status, diff statistics, staged statistics, log or branches. Requires admin and ad-hoc policy."""
+        return await self.router.call("git_inspect", {"path": path, "mode": mode, "workspace": workspace}, device_id)
+
+    async def service_status(self, unit: str, user: bool = True, workspace: str = "sandbox",
+                             device_id: str | None = None) -> CommandResult:
+        """Inspect systemd unit state without modifying services. Requires admin and ad-hoc policy."""
+        return await self.router.call("service_status", {"unit": unit, "user": user, "workspace": workspace}, device_id)
+
     async def system_info(self, device_id: str | None = None) -> InfoResult:
         """Покажи сведения о разрешённом устройстве (локальном или через SSH)."""
         return await self.router.call("system_info", {}, device_id)
@@ -330,6 +364,13 @@ class Server:
                          workspace: str = "sandbox") -> ListResult:
         """Прочти до 100 имён внутри выбранного workspace (по умолчанию sandbox)."""
         return await self.router.call("list_files", {"path": path, "workspace": workspace}, device_id)
+
+    async def search_files(self, query: str, path: str = ".", glob: str = "*",
+                           mode: str = "content", limit: int = 50, case_sensitive: bool = False,
+                           workspace: str = "sandbox", device_id: str | None = None) -> SearchResult:
+        """Search literal text or filenames within an approved workspace. Bounded UTF-8 search; skips symlinks, binary and large files."""
+        return await self.router.call("search_files", {"query": query, "path": path, "glob": glob,
+            "mode": mode, "limit": limit, "case_sensitive": case_sensitive, "workspace": workspace}, device_id)
 
     async def read_text(self, path: str, device_id: str | None = None,
                         workspace: str = "sandbox") -> ReadResult:

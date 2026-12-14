@@ -1,7 +1,9 @@
 """Sandbox для имён файлов без абсолютных путей, .. и переходов через symlink."""
 from __future__ import annotations
 
+import fnmatch
 import hashlib
+import time
 import os
 from pathlib import Path
 import secrets
@@ -75,6 +77,79 @@ class SafeFiles:
             return {"entries": sorted(names[:100], key=lambda x: x["name"]), "truncated": len(names) > 100}
         finally:
             os.close(fd)
+
+    def search_files(self, query: str, path: str = ".", glob: str = "*",
+                     mode: str = "content", limit: int = 50,
+                     case_sensitive: bool = False) -> dict:
+        """Bounded literal search; never follow directory or file symlinks."""
+        if (not query or len(query) > 512 or not glob or len(glob) > 128
+                or mode not in {"name", "content"} or not 1 <= limit <= 100):
+            raise ValueError("Invalid search options")
+        query = query if case_sensitive else query.casefold()
+        hits, scanned, bytes_read = [], 0, 0
+        truncated = False
+        deadline = time.monotonic() + 5
+        excluded = {".git", ".venv", "node_modules", "__pycache__", ".cache"}
+        def walk(fd, prefix, depth):
+            nonlocal scanned, bytes_read, truncated
+            if depth > 32:
+                truncated = True
+                return
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    if (scanned >= 10000 or bytes_read >= 16*1024*1024
+                            or time.monotonic() >= deadline or len(hits) >= limit):
+                        truncated = True
+                        return
+                    scanned += 1
+                    rel = prefix + entry.name
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if entry.name in excluded:
+                                continue
+                            child = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                            try:
+                                walk(child, rel + "/", depth + 1)
+                            finally:
+                                os.close(child)
+                        elif entry.is_file(follow_symlinks=False) and fnmatch.fnmatchcase(entry.name, glob):
+                            name = rel if case_sensitive else rel.casefold()
+                            if mode == "name":
+                                if query in name:
+                                    hits.append({"path": rel})
+                                continue
+                            item = os.open(entry.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                            try:
+                                st = os.fstat(item)
+                                if not stat.S_ISREG(st.st_mode) or st.st_size > self.MAX_TEXT:
+                                    continue
+                                payload = os.read(item, self.MAX_TEXT + 1)
+                                bytes_read += len(payload)
+                            finally:
+                                os.close(item)
+                            if b"\x00" in payload or len(payload) > self.MAX_TEXT:
+                                continue
+                            try:
+                                content = payload.decode("utf-8")
+                            except UnicodeError:
+                                continue
+                            for lineno, line in enumerate(content.splitlines(), 1):
+                                hay = line if case_sensitive else line.casefold()
+                                if query in hay:
+                                    hits.append({"path": rel, "line": lineno, "text": line[:400]})
+                                    if len(hits) >= limit:
+                                        truncated = True
+                                        return
+                    except OSError:
+                        continue
+        fd = self._directory_fd(path)
+        try:
+            walk(fd, "" if path == "." else "/".join(self.parts(path)) + "/", 0)
+        finally:
+            os.close(fd)
+        return {"matches": hits, "scanned": scanned, "bytes_read": bytes_read, "truncated": truncated}
 
     def read_text(self, path: str) -> dict:
         parts = self.parts(path)

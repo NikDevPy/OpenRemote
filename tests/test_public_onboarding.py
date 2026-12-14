@@ -51,7 +51,10 @@ class PublicOnboardingTests(unittest.TestCase):
             'printf "%s\\n" "$@" >> "$HOME/fake-tunnel-calls.txt"\n'
             'if [[ "$1" == "init" ]]; then\n'
             '  mkdir -p "$HOME/.config/tunnel-client"\n'
-            '  touch "$HOME/.config/tunnel-client/openremote-agent.yaml"\n'
+            '  while [[ "$#" -gt 0 ]]; do\n'
+            '    if [[ "$1" == "--profile" ]]; then touch "$HOME/.config/tunnel-client/$2.yaml"; break; fi\n'
+            '    shift\n'
+            '  done\n'
             "fi\n"
         )
         fake_tunnel.chmod(0o700)
@@ -137,6 +140,34 @@ class PublicOnboardingTests(unittest.TestCase):
         repeated = self.setup()
         self.assertNotEqual(repeated.returncode, 0)
         self.assertIn("refusing to overwrite", repeated.stderr.lower())
+
+    def test_secondary_profile_coexists_with_primary(self):
+        self.assertEqual(self.setup().returncode, 0)
+        primary_unit = self.home / ".config/systemd/user/openremote-agent-tunnel.service"
+        before = primary_unit.read_bytes()
+        secondary = self.home / ".config/openremote-agent-secondary"
+        secondary.mkdir(mode=0o700)
+        config = json.loads(self.config.read_text())
+        config["root"] = str(self.home / "secondary-sandbox")
+        config["state"] = str(self.home / "secondary-state")
+        (secondary / "agent.json").write_text(json.dumps(config))
+        (secondary / "runtime-key").write_text("secondary-fake-secret")
+        (secondary / "runtime-key").chmod(0o600)
+        self.env.update({"OPENREMOTE_PROFILE": "openremote-agent-secondary",
+                         "OPENREMOTE_HEALTH_ADDR": "127.0.0.1:18768",
+                         "OPENREMOTE_CONFIG": str(secondary / "agent.json"),
+                         "OPENREMOTE_RUNTIME_KEY": str(secondary / "runtime-key")})
+        result = self.setup("tunnel_abcdef0123456789abcdef0123456789")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(primary_unit.read_bytes(), before)
+        wrapper = self.home / ".local/libexec/openremote-agent-secondary-tunnel-start"
+        unit = self.home / ".config/systemd/user/openremote-agent-secondary-tunnel.service"
+        self.assertIn("run --profile openremote-agent-secondary", wrapper.read_text())
+        self.assertIn("openremote-agent-secondary-tunnel-start", unit.read_text())
+        self.assertTrue((self.home / ".config/tunnel-client/openremote-agent-secondary.yaml").exists())
+        self.assertNotIn("secondary-fake-secret", result.stderr + result.stdout + wrapper.read_text())
+        self.env["OPENREMOTE_HEALTH_ADDR"] = "127.0.0.1:18767"
+        self.assertNotEqual(self.setup().returncode, 0)
 
     def test_rejects_unsafe_key_permissions(self):
         self.keyfile.chmod(0o644)

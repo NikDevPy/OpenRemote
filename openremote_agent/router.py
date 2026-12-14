@@ -15,10 +15,14 @@ from .engine import Agent
 
 REQUIRED_ROLES = {
     "system_info": "viewer",
+    "host_metrics": "viewer",
+    "git_inspect": "admin",
+    "service_status": "admin",
     "probe_device": "viewer",
     "list_workspaces": "viewer",
     "list_files": "viewer",
     "read_text": "viewer",
+    "search_files": "viewer",
     "write_text": "operator",
     "replace_text": "operator",
     "run_argv": "admin",
@@ -179,7 +183,7 @@ class Router:
         if target == self.agent.config.device_id:
             # Локальная реализация ещё раз проверяет роли и пути.
             fn = getattr(self.agent, tool)
-            if tool in {"execute_command", "run_argv"}:
+            if tool in {"execute_command", "run_argv", "git_inspect", "service_status"}:
                 return await fn(**arguments)
             return fn(**arguments)
 

@@ -5,6 +5,7 @@
 # Usage: ./scripts/setup_agent_tunnel.sh tunnel_<your-32-character-hex-id>
 #
 # Optional environment overrides (absolute paths):
+#   OPENREMOTE_PROFILE     distinct profile name (default openremote-agent)
 #   TUNNEL_CLIENT          path to the downloaded official tunnel-client
 #   OPENREMOTE_CONFIG      path to private agent.json
 #   OPENREMOTE_RUNTIME_KEY path to private Platform runtime key file
@@ -22,16 +23,24 @@ fi
 tunnel_id="$1"
 repo="$(cd -- "$(dirname -- "$0")/.." && pwd -P)"
 home="$HOME"
-profile_name="openremote-agent"
+profile_name="${OPENREMOTE_PROFILE:-openremote-agent}"
+if [[ ! "$profile_name" =~ ^openremote-agent(-[a-z0-9][a-z0-9-]{0,31})?$ ]]; then
+    echo "Invalid OpenRemote profile name." >&2
+    exit 2
+fi
 profile="$home/.config/tunnel-client/$profile_name.yaml"
-wrapper="$home/.local/libexec/openremote-agent-tunnel-start"
-unit="$home/.config/systemd/user/openremote-agent-tunnel.service"
+wrapper="$home/.local/libexec/$profile_name-tunnel-start"
+unit="$home/.config/systemd/user/$profile_name-tunnel.service"
 
-agent_config="$home/.config/openremote-agent/agent.json"
-key_file="$home/.config/openremote-agent/runtime-key"
+agent_config="$home/.config/$profile_name/agent.json"
+key_file="$home/.config/$profile_name/runtime-key"
 python_bin="$repo/.venv/bin/python"
 tunnel_bin="$(command -v tunnel-client || true)"
 health_addr="127.0.0.1:18767"
+if [[ "$profile_name" != "openremote-agent" && -z "${OPENREMOTE_HEALTH_ADDR:-}" ]]; then
+    echo "A separate OPENREMOTE_HEALTH_ADDR is required for a secondary profile." >&2
+    exit 2
+fi
 
 if [[ -n "$(printenv OPENREMOTE_CONFIG 2>/dev/null || true)" ]]; then
     agent_config="$(printenv OPENREMOTE_CONFIG)"
@@ -52,6 +61,17 @@ fi
 if [[ ! "$health_addr" =~ ^127\.0\.0\.1:[0-9]{2,5}$ ]]; then
     echo "The health listener must bind 127.0.0.1:<port>" >&2
     exit 2
+fi
+if [[ "$profile_name" != "openremote-agent" ]]; then
+    if [[ "$health_addr" == "127.0.0.1:18767" || "$health_addr" == "127.0.0.1:18766" ]]; then
+        echo "Primary and probe health ports are reserved." >&2
+        exit 2
+    fi
+    if [[ "$(realpath -m "$agent_config")" == "$(realpath -m "$home/.config/openremote-agent/agent.json")" ||
+          "$(realpath -m "$key_file")" == "$(realpath -m "$home/.config/openremote-agent/runtime-key")" ]]; then
+        echo "Secondary profile cannot reuse the primary config or key file." >&2
+        exit 2
+    fi
 fi
 for path in "$agent_config" "$key_file"; do
     if [[ "$path" != /* || ! -f "$path" || -L "$path" ]]; then
@@ -89,7 +109,7 @@ if [[ ! -s "$key_file" ]]; then
 fi
 
 # Fail before changing anything when the local agent config is invalid.
-"$python_bin" -m openremote_agent.server --config "$agent_config" --doctor >/dev/null
+PYTHONPATH="$repo" "$python_bin" -m openremote_agent.server --config "$agent_config" --doctor >/dev/null
 if ! command -v systemctl >/dev/null 2>&1 || ! systemctl --user show-environment >/dev/null 2>&1; then
     echo "A working systemd --user manager is required; otherwise use tunnel-client run manually." >&2
     exit 2
@@ -97,7 +117,7 @@ fi
 
 # Quote the stdio command so paths with spaces cannot become shell syntax.
 printf -v mcp_command '%q ' \
-    "$python_bin" -m openremote_agent.server \
+    /usr/bin/env "PYTHONPATH=$repo" "$python_bin" -m openremote_agent.server \
     --transport stdio --config "$agent_config"
 
 CONTROL_PLANE_API_KEY="$(cat "$key_file")"
@@ -128,19 +148,19 @@ if [[ ! -r "\$key_file" ]]; then
 fi
 CONTROL_PLANE_API_KEY="\$(cat "\$key_file")"
 export CONTROL_PLANE_API_KEY
-exec $tunnel_quoted run --profile openremote-agent
+exec $tunnel_quoted run --profile $profile_name
 EOF
 chmod 700 "$wrapper"
 
-cat > "$unit" <<'UNIT'
+cat > "$unit" <<UNIT
 [Unit]
-Description=OpenRemote Agent private MCP tunnel
+Description=OpenRemote Agent private MCP tunnel ($profile_name)
 Wants=network-online.target
 After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/libexec/openremote-agent-tunnel-start
+ExecStart=%h/.local/libexec/$profile_name-tunnel-start
 Restart=on-failure
 RestartSec=8
 UMask=0077
@@ -151,10 +171,10 @@ WantedBy=default.target
 UNIT
 chmod 600 "$unit"
 systemctl --user daemon-reload
-systemctl --user enable --now openremote-agent-tunnel.service
+systemctl --user enable --now "$profile_name-tunnel.service"
 unset CONTROL_PLANE_API_KEY
 
 echo "OpenRemote Agent tunnel configured."
-echo "Service: openremote-agent-tunnel.service"
+echo "Service: $profile_name-tunnel.service"
 echo "Check readiness: curl -fsS http://$health_addr/readyz"
 echo "Then connect YOUR tunnel from ChatGPT Plugins -> + -> Add custom MCP server -> Tunnel."

@@ -159,6 +159,70 @@ class Agent:
         result["operation_id"] = self.audit.record("system_info", "ok", started)
         return result
 
+    def host_metrics(self, workspace: str = "sandbox", device_id: str | None = None) -> dict:
+        """Small, read-only host snapshot; no process arguments or environment."""
+        import shutil
+        started = self._guard("host_metrics", "viewer", device_id)
+        with self._file_area(workspace) as area:
+            disk = shutil.disk_usage(area.root)
+        memory = {}
+        with open("/proc/meminfo", encoding="ascii") as f:
+            for line in f:
+                key, _, value = line.partition(":")
+                if key in {"MemTotal", "MemAvailable", "SwapTotal", "SwapFree"}:
+                    memory[key] = int(value.split()[0]) * 1024
+        with open("/proc/uptime", encoding="ascii") as f:
+            uptime = float(f.read().split()[0])
+        return {"device_id": self.config.device_id, "cpu_count": os.cpu_count(),
+                "load_avg": list(os.getloadavg()), "uptime_seconds": uptime,
+                "memory_bytes": memory, "disk_bytes": {"total": disk.total, "used": disk.used, "free": disk.free},
+                "operation_id": self.audit.record("host_metrics", "ok", started)}
+
+    async def git_inspect(self, path: str = ".", mode: str = "status", workspace: str = "sandbox",
+                          device_id: str | None = None) -> dict:
+        """Fixed Git diagnostics, retaining admin/ad-hoc command policy."""
+        self._guard("git_inspect", "admin", device_id)
+        if not self.config.ad_hoc_enabled:
+            raise PermissionError("ad_hoc_enabled is required")
+        choices = {
+            "status": ["status", "--short", "--branch", "--untracked-files=normal"],
+            "diff": ["diff", "--no-ext-diff", "--no-textconv", "--stat"],
+            "staged": ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--stat"],
+            "log": ["log", "-n", "20", "--oneline", "--no-decorate"],
+            "branches": ["branch", "--no-color", "--list"],
+        }
+        if mode not in choices:
+            raise ValueError("Unknown Git mode")
+        try:
+            with self._file_area(workspace) as area:
+                fd = area._directory_fd(path)
+                os.close(fd)
+                root = area.root if path == "." else area.root.joinpath(*area.parts(path))
+        except (ValueError, OSError, PermissionError):
+            raise ValueError("Git path outside approved workspace or unavailable") from None
+        return await self.run_argv(
+            ["/usr/bin/git", "--no-pager", "--no-optional-locks",
+             "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+             "-C", str(root), *choices[mode]], workspace=workspace, timeout=15, device_id=device_id)
+
+    async def service_status(self, unit: str, user: bool = True, workspace: str = "sandbox",
+                             device_id: str | None = None) -> dict:
+        """Read fixed systemd properties, no logs or environment."""
+        import re
+        self._guard("service_status", "admin", device_id)
+        if not self.config.ad_hoc_enabled:
+            raise PermissionError("ad_hoc_enabled is required")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@:-]{0,150}\.(?:service|timer|socket|target)", unit):
+            raise ValueError("Invalid systemd unit")
+        argv = ["/usr/bin/systemctl"]
+        if user:
+            runtime = "/run/user/" + str(os.getuid())
+            argv = ["/usr/bin/env", "XDG_RUNTIME_DIR=" + runtime,
+                    "DBUS_SESSION_BUS_ADDRESS=unix:path=" + runtime + "/bus",
+                    "/usr/bin/systemctl", "--user"]
+        argv += ["show", "--no-pager", "--property=Id,LoadState,ActiveState,SubState,MainPID,Result", unit]
+        return await self.run_argv(argv, workspace=workspace, timeout=10, device_id=device_id)
+
     def list_devices(self) -> dict:
         started = self._guard("list_devices", "viewer", None)
         return {"devices": [{"device_id": self.config.device_id, "status": "online", "transport": "local"}],
@@ -197,6 +261,19 @@ class Agent:
             self.audit.record("list_files", "denied", started)
             raise ValueError("Каталог недоступен по политике OpenRemote") from None
         result["operation_id"] = self.audit.record("list_files", "ok", started)
+        return result
+
+    def search_files(self, query: str, path: str = ".", glob: str = "*",
+                     mode: str = "content", limit: int = 50, case_sensitive: bool = False,
+                     workspace: str = "sandbox", device_id: str | None = None) -> dict:
+        started = self._guard("search_files", "viewer", device_id)
+        try:
+            with self._file_area(workspace) as area:
+                result = area.search_files(query, path, glob, mode, limit, case_sensitive)
+        except (ValueError, OSError, PermissionError):
+            self.audit.record("search_files", "denied", started)
+            raise ValueError("Search denied or invalid options") from None
+        result["operation_id"] = self.audit.record("search_files", "ok", started)
         return result
 
     def read_text(self, path: str, device_id: str | None = None,
