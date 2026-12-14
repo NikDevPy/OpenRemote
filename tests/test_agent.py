@@ -158,6 +158,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     "search_files", "host_metrics", "git_inspect", "service_status",
                     "copy_file", "batch_query",
                     "capabilities", "privileged_request", "privileged_status", "privileged_list", "privileged_cancel",
+                    "file_stat", "tree_change", "process_list", "journal_tail", "journal_follow",
+                    "docker_control", "docker_diagnostics", "serial_start", "debug_profiles",
+                    "debug_start", "copy_file_start", "terminal_write_bytes",
                     "desktop_clipboard_read", "desktop_clipboard_write", "desktop_window_action",
                     "archive_list", "archive_create", "archive_extract",
                     "batch_read", "batch_edit", "make_directory", "git_change", "service_control",
@@ -215,6 +218,12 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 cap = await session.call_tool("capabilities", {})
                 self.assertFalse(cap.isError, str(cap.content))
                 self.assertFalse(cap.structuredContent["features"]["privileged"])
+                meta = await session.call_tool("file_stat", {"path": "roundtrip.txt"})
+                self.assertFalse(meta.isError, str(meta.content))
+                self.assertEqual(meta.structuredContent["size"], 5)
+                proc = await session.call_tool("process_list", {"limit": 2})
+                self.assertFalse(proc.isError)
+                self.assertLessEqual(len(proc.structuredContent["processes"]), 2)
                 denied_root = await session.call_tool("privileged_request", {"action": "diagnostic"})
                 self.assertTrue(denied_root.isError)
                 net = await session.call_tool("network_inventory", {})

@@ -19,6 +19,8 @@ CHUNK = 131072
 BATCH_TOOLS = {
     "system_info": set(),
     "capabilities": set(),
+    "process_list": {"limit","sort"},
+    "file_stat": {"path","workspace"},
     "host_metrics": {"workspace"},
     "hardware_inventory": set(),
     "network_inventory": set(),
@@ -60,7 +62,7 @@ class GatewayOperations:
 
     async def copy_file(self, source_device, source_workspace, source_path,
                         target_device, target_workspace, target_path,
-                        expected_existing_sha256=None):
+                        expected_existing_sha256=None, *, max_copy=MAX_COPY, deadline=55, progress=None):
         started=self.agent._guard("copy_file","operator",None)
         src_id=source_device or self.agent.config.device_id
         dst_id=target_device or self.agent.config.device_id
@@ -74,14 +76,14 @@ class GatewayOperations:
             raise ValueError("Source and destination are identical")
         upload_id=None
         try:
-            async with asyncio.timeout(55):
+            async with asyncio.timeout(deadline):
                 async with AsyncExitStack() as stack:
                     src=await self.endpoint(stack,src_id)
                     dst=src if src_id==dst_id else await self.endpoint(stack,dst_id)
                     info=await src("binary_file_info",{"workspace":source_workspace,"path":src_path})
                     size=info["size"]
-                    if type(size) is not int or not 0<=size<=MAX_COPY:
-                        raise ValueError("Direct copy limit is 4 MiB; use resumable upload for larger files")
+                    if type(size) is not int or not 0<=size<=max_copy:
+                        raise ValueError("Copy size exceeds operation budget")
                     digest=info["sha256"]
                     upload=await dst("begin_upload",{"workspace":target_workspace,"path":dst_path,
                         "total_size":size,"sha256":digest,"expected_existing_sha256":expected_existing_sha256})
@@ -101,6 +103,7 @@ class GatewayOperations:
                             offset+=len(payload)
                             if response["received"]!=offset:
                                 raise ValueError("Unexpected destination offset")
+                            if progress is not None:progress(offset,size)
                         result=await dst("finish_upload",{"upload_id":upload_id})
                         if result["sha256"]!=digest or result["size"]!=size or not result["completed"]:
                             raise ValueError("Destination verification failed")

@@ -75,6 +75,7 @@ async def execute_command(folder: Path, spec: dict) -> None:
                 if allowance:
                     part = chunk[:allowance]
                     handle.write(part)
+                    handle.flush()  # expose incremental output to job_snapshot while running
                     saved += len(part)
                 if len(chunk) > allowance:
                     clipped = True

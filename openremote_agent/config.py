@@ -102,6 +102,11 @@ class Config:
     privileged_system_units: tuple[str, ...] = ()
     privileged_packages: tuple[str, ...] = ()
     privileged_apt_update: bool = False
+    serial_ports: tuple[str, ...] = ()
+    journal_units: tuple[str, ...] = ()
+    docker_enabled: bool = False
+    docker_containers: tuple[str, ...] = ()
+    debug_commands: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not DEVICE_RE.fullmatch(self.device_id):
@@ -136,6 +141,18 @@ class Config:
                 or any(not isinstance(x,str) or not re.fullmatch(r"[a-z0-9][a-z0-9+.-]{0,99}",x)
                     for x in self.privileged_packages)):
             raise ValueError("Invalid privileged package allowlist")
+        if type(self.docker_enabled) is not bool:
+            raise ValueError("Invalid Docker flag")
+        for values,pattern in (
+            (self.serial_ports,r"/dev/(?:tty(?:USB|ACM|S|AMA|THS)[0-9]+|serial/by-(?:id|path)/[A-Za-z0-9_.:+-]+)"),
+            (self.journal_units,r"[A-Za-z0-9][A-Za-z0-9_.@:-]{0,150}\.(?:service|timer|socket)"),
+            (self.docker_containers,r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"),
+            (self.debug_commands,r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")):
+            if (not isinstance(values,tuple) or len(values)>64 or
+                any(not isinstance(x,str) or not re.fullmatch(pattern,x) for x in values)):
+                raise ValueError("Invalid engineering tool allowlist")
+        if any(x not in self.commands or self.commands[x].risk!="standard" for x in self.debug_commands):
+            raise ValueError("Debug profiles must reference standard owner commands")
         if self.desktop_input_enabled and not self.desktop_enabled:
             raise ValueError("Управление экраном требует desktop_enabled")
         if not self.root.is_absolute() or not self.state.is_absolute():
@@ -161,7 +178,7 @@ def load_config(path: Path) -> Config:
     if not path.is_file() or path.is_symlink() or st.st_uid != os.getuid() or st.st_mode & 0o022:
         raise ValueError("Конфигурация должна принадлежать пользователю и не допускать чужой записи")
     data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or set(data) - {"device_id", "root", "state", "role", "commands", "peers", "workspaces", "ad_hoc_enabled", "desktop_enabled", "desktop_input_enabled", "terminal_enabled", "desktop_clipboard_enabled", "git_write_enabled", "user_service_units", "privileged_enabled", "privileged_system_units", "privileged_packages", "privileged_apt_update"}:
+    if not isinstance(data, dict) or set(data) - {"device_id", "root", "state", "role", "commands", "peers", "workspaces", "ad_hoc_enabled", "desktop_enabled", "desktop_input_enabled", "terminal_enabled", "desktop_clipboard_enabled", "git_write_enabled", "user_service_units", "privileged_enabled", "privileged_system_units", "privileged_packages", "privileged_apt_update", "serial_ports", "journal_units", "docker_enabled", "docker_containers", "debug_commands"}:
         raise ValueError("Неизвестные ключи конфигурации")
     entries = data.get("commands", {})
     if not isinstance(entries, dict):
@@ -200,6 +217,12 @@ def load_config(path: Path) -> Config:
     packages = data.get("privileged_packages", [])
     if not isinstance(system_units,list) or not isinstance(packages,list):
         raise ValueError("Privileged allowlists must be lists")
+    engineering={}
+    for key in ("serial_ports","journal_units","docker_containers","debug_commands"):
+        value=data.get(key,[])
+        if not isinstance(value,list):
+            raise ValueError("Engineering allowlists must be lists")
+        engineering[key]=tuple(value)
     return Config(
         device_id=data["device_id"], root=Path(data["root"]),
         state=Path(data["state"]), role=data.get("role", "viewer"),
@@ -215,4 +238,6 @@ def load_config(path: Path) -> Config:
         privileged_system_units=tuple(system_units),
         privileged_packages=tuple(packages),
         privileged_apt_update=data.get("privileged_apt_update",False),
+        docker_enabled=data.get("docker_enabled",False),
+        **engineering,
     )

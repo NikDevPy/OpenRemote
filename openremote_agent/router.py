@@ -15,6 +15,17 @@ from .engine import Agent
 
 REQUIRED_ROLES = {
     "system_info": "viewer",
+    "file_stat": "viewer",
+    "tree_change": "operator",
+    "process_list": "viewer",
+    "journal_tail": "admin",
+    "docker_control": "admin",
+    "docker_diagnostics": "admin",
+    "journal_follow": "admin",
+    "serial_start": "admin",
+    "debug_profiles": "admin",
+    "debug_start": "admin",
+
     "capabilities": "viewer",
     "privileged_request": "admin",
     "privileged_status": "admin",
@@ -37,6 +48,7 @@ REQUIRED_ROLES = {
     "terminal_status": "admin",
     "terminal_read": "admin",
     "terminal_write": "admin",
+    "terminal_write_bytes": "admin",
     "terminal_resize": "admin",
     "terminal_close": "admin",
     "terminal_purge": "admin",
@@ -222,7 +234,7 @@ class Router:
                         return fn(**arguments)
                 except TimeoutError:
                     raise PermissionError("Desktop access suspended during local privileged review") from None
-            if tool in {"execute_command", "run_argv", "git_inspect", "service_status", "git_change", "service_control"}:
+            if tool in {"execute_command", "run_argv", "git_inspect", "service_status", "git_change", "service_control", "journal_tail", "docker_control", "docker_diagnostics"}:
                 return await fn(**arguments)
             return fn(**arguments)
 

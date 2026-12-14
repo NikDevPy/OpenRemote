@@ -90,6 +90,28 @@ class CapabilitiesResult(TypedDict):
     agent_budgets: dict
     operation_id: str
 
+class FileStatResult(TypedDict):
+    type: str
+    size: int
+    modified_ns: int
+    mode: str
+    operation_id: str
+
+class TreeChangeResult(TypedDict):
+    phase: str
+    entries: int
+    bytes: int
+    operation_id: str
+
+class ProcessListResult(TypedDict):
+    processes: list[dict]
+    total: int
+    operation_id: str
+
+class DebugProfilesResult(TypedDict):
+    profiles: list[dict]
+    operation_id: str
+
 class PrivilegedListResult(TypedDict):
     requests: list[dict]
     operation_id: str
@@ -450,6 +472,18 @@ class Server:
         # Назначение команды задаётся локальной политикой и может быть необратимым.
         command_write = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
         self.mcp.tool(annotations=read)(self.system_info)
+        self.mcp.tool(annotations=read)(self.file_stat)
+        self.mcp.tool(annotations=replace_write)(self.tree_change)
+        self.mcp.tool(annotations=read)(self.process_list)
+        self.mcp.tool(annotations=read)(self.journal_tail)
+        self.mcp.tool(annotations=command_write)(self.docker_control)
+        self.mcp.tool(annotations=read)(self.docker_diagnostics)
+        self.mcp.tool(annotations=command_write)(self.journal_follow)
+        self.mcp.tool(annotations=command_write)(self.serial_start)
+        self.mcp.tool(annotations=read)(self.debug_profiles)
+        self.mcp.tool(annotations=command_write)(self.debug_start)
+        self.mcp.tool(annotations=replace_write)(self.copy_file_start)
+
         self.mcp.tool(annotations=read)(self.capabilities)
         self.mcp.tool(annotations=command_write)(self.privileged_request)
         self.mcp.tool(annotations=read)(self.privileged_status)
@@ -474,6 +508,7 @@ class Server:
         self.mcp.tool(annotations=read)(self.terminal_status)
         self.mcp.tool(annotations=read)(self.terminal_read)
         self.mcp.tool(annotations=command_write)(self.terminal_write)
+        self.mcp.tool(annotations=command_write)(self.terminal_write_bytes)
         self.mcp.tool(annotations=write)(self.terminal_resize)
         self.mcp.tool(annotations=command_write)(self.terminal_close)
         self.mcp.tool(annotations=replace_write)(self.terminal_purge)
@@ -551,6 +586,12 @@ class Server:
     async def terminal_write(self, terminal_id: str, text: str, device_id: str | None = None) -> TerminalWriteResult:
         """Send UTF-8 input to PTY, including newline or control characters; return accepted byte count."""
         return await self.router.call("terminal_write", {"terminal_id":terminal_id,"text":text}, device_id)
+
+    async def terminal_write_bytes(self,terminal_id: str,data_base64: str,
+                                   device_id: str | None=None) -> TerminalWriteResult:
+        """Write up to 8192 arbitrary bytes encoded in base64 to an approved PTY. Useful for serial protocols; returns accepted bytes."""
+        return await self.router.call("terminal_write_bytes",{"terminal_id":terminal_id,
+            "data_base64":data_base64},device_id)
 
     async def terminal_resize(self, terminal_id: str, rows: int, cols: int,
                               device_id: str | None = None) -> TerminalResizeResult:
@@ -642,6 +683,69 @@ class Server:
     async def capabilities(self, device_id: str | None = None) -> CapabilitiesResult:
         """Return local policy flags and documented Secure MCP Tunnel defaults, not live quotas. Use jobs for long work, bounded chunks for files, and spaced status polls."""
         return await self.router.call("capabilities", {}, device_id)
+
+    async def file_stat(self,path: str,workspace: str="sandbox",device_id: str | None=None) -> FileStatResult:
+        """Read metadata of one approved workspace path without following its final symlink."""
+        return await self.router.call("file_stat",{"path":path,"workspace":workspace},device_id)
+
+    async def tree_change(self,source: str,target: str,action: str,dry_run: bool=True,
+                          workspace: str="sandbox",device_id: str | None=None) -> TreeChangeResult:
+        """Copy or move a file or directory within one writable workspace. Default dry run, no overwrite, no symlinks. Up to 2048 entries and 64 MiB. Copy can leave partial output on failure."""
+        return await self.router.call("tree_change",{"source":source,"target":target,
+            "action":action,"dry_run":dry_run,"workspace":workspace},device_id)
+
+    async def process_list(self,limit: int=50,sort: str="rss",device_id: str | None=None) -> ProcessListResult:
+        """List same-UID process metadata sorted by rss, cpu_ticks or pid. No command arguments or environment."""
+        return await self.router.call("process_list",{"limit":limit,"sort":sort},device_id)
+
+    async def journal_tail(self,unit: str,lines: int=30,user: bool=True,workspace: str="sandbox",
+                           device_id: str | None=None) -> CommandResult:
+        """Read recent journal lines for an explicitly owner-allowed service, subject to OS permissions and output budget."""
+        return await self.router.call("journal_tail",{"unit":unit,"lines":lines,"user":user,
+            "workspace":workspace},device_id)
+
+    async def journal_follow(self,unit: str,user: bool=True,timeout: int=300,
+                             workspace: str="sandbox",device_id: str | None=None) -> JobStartResult:
+        """Start a bounded live journal stream for an approved unit. Read job_snapshot/output and cancel when finished; logs may contain sensitive application data."""
+        return await self.router.call("journal_follow",{"unit":unit,"user":user,
+            "timeout":timeout,"workspace":workspace},device_id)
+
+    async def docker_diagnostics(self,action: str,container: str="",lines: int=30,
+                                 workspace: str="sandbox",device_id: str | None=None) -> CommandResult:
+        """List or inspect local containers; bounded logs and resource statistics for owner-approved containers."""
+        return await self.router.call("docker_diagnostics",{"action":action,"container":container,
+            "lines":lines,"workspace":workspace},device_id)
+
+    async def docker_control(self,action: str,container: str="",workspace: str="sandbox",
+                              device_id: str | None=None) -> CommandResult:
+        """List containers or start/stop/restart/status of an owner-approved existing container. Requires admin and Docker opt-in. No create, exec, mounts or privileged containers."""
+        return await self.router.call("docker_control",{"action":action,"container":container,
+            "workspace":workspace},device_id)
+
+    async def serial_start(self,port: str,baud: int=115200,timeout: int=3600,
+                           workspace: str="sandbox",device_id: str | None=None) -> TerminalStatusResult:
+        """Open an approved serial port as raw 8N1 with a cooperative lease. Use terminal_read/write/close for I/O. Admin and terminal opt-in required."""
+        return await self.router.call("serial_start",{"port":port,"baud":baud,"timeout":timeout,
+            "workspace":workspace},device_id)
+
+    async def debug_profiles(self,device_id: str | None=None) -> DebugProfilesResult:
+        """List owner-configured debugger command profiles and summaries, not argv."""
+        return await self.router.call("debug_profiles",{},device_id)
+
+    async def debug_start(self,profile: str,timeout: int=3600,workspace: str="sandbox",
+                          device_id: str | None=None) -> TerminalStatusResult:
+        """Start a preconfigured interactive debugger via PTY, with a shared hardware-debug lease. Use terminal tools for interaction."""
+        return await self.router.call("debug_start",{"profile":profile,"timeout":timeout,
+            "workspace":workspace},device_id)
+
+    async def copy_file_start(self,source_path: str,target_path: str,
+                        source_device: str | None=None,target_device: str | None=None,
+                        source_workspace: str="sandbox",target_workspace: str="sandbox",
+                        expected_existing_sha256: str | None=None,timeout: int=3600,
+                        idempotency_key: str | None=None) -> JobStartResult:
+        """Queue background copy up to 1 GiB and 6h between registered devices. SHA-256 verified; use job_snapshot and cancel_job. No bytes returned to chat. Admin/ad-hoc required."""
+        return self.agent.copy_file_start(source_path,target_path,source_device,target_device,
+            source_workspace,target_workspace,expected_existing_sha256,timeout,idempotency_key)
 
     async def network_inventory(self, device_id: str | None = None) -> NetworkResult:
         """Read local network interfaces, IP addresses and counters. No remote probes or packet capture."""
@@ -956,7 +1060,7 @@ def main() -> None:
     if sys.platform != "linux" or os.geteuid() == 0:
         parser.error("Linux MVP работает от обычного пользователя, не root")
     config = load_config(args.config)
-    agent = Agent(config)
+    agent = Agent(config, args.config.absolute())
     try:
         if args.approve_command is not None:
             command = config.commands.get(args.approve_command)

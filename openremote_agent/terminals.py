@@ -158,7 +158,12 @@ class Terminals:
         return read_output(data,snapshot["end"],offset,limit)
 
     def write(self, terminal_id, text):
-        data = text.encode("utf-8")
+        return self.write_bytes(terminal_id,base64.b64encode(text.encode("utf-8")).decode())
+
+    def write_bytes(self, terminal_id, data_base64):
+        if not isinstance(data_base64,str) or len(data_base64)>10924:
+            raise ValueError("Invalid terminal input")
+        data = base64.b64decode(data_base64,validate=True)
         if not 1 <= len(data) <= 8192:
             raise ValueError("Terminal input must contain 1–8192 bytes")
         return self._rpc(self.folder(terminal_id),{"op":"write","data":base64.b64encode(data).decode()})

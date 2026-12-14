@@ -15,7 +15,7 @@ class TunnelContractTests(unittest.IsolatedAsyncioTestCase):
                 tools=await Server(a).mcp.list_tools()
                 names={t.name for t in tools}
                 self.assertEqual(len(names),len(tools))
-                self.assertGreaterEqual(len(tools),72)
+                self.assertEqual(len(tools),84)
                 encoded=json.dumps([t.model_dump(mode="json",by_alias=True,exclude_none=True)
                                     for t in tools],ensure_ascii=False).encode()
                 self.assertLess(len(encoded),1024*1024)

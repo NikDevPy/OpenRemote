@@ -24,8 +24,9 @@ from .terminals import Terminals
 class Agent:
     MAX_OUTPUT = 8192
 
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, config_path=None):
         self.config = config
+        self.config_path = config_path
         self.files = SafeFiles(config.root)
         try:
             self.audit = Audit(config.state)
@@ -234,6 +235,9 @@ class Agent:
     def terminal_write(self, terminal_id: str, text: str, device_id: str | None = None) -> dict:
         return self._terminal_op("terminal_write", "write", device_id, terminal_id, text)
 
+    def terminal_write_bytes(self,terminal_id: str,data_base64: str,device_id: str | None=None) -> dict:
+        return self._terminal_op("terminal_write_bytes","write_bytes",device_id,terminal_id,data_base64)
+
     def terminal_resize(self, terminal_id: str, rows: int, cols: int,
                         device_id: str | None = None) -> dict:
         return self._terminal_op("terminal_resize", "resize", device_id, terminal_id, rows, cols)
@@ -313,16 +317,174 @@ class Agent:
                     "desktop_input":c.desktop_input_enabled,"clipboard":c.desktop_clipboard_enabled,
                     "terminal":c.terminal_enabled,"git_write":c.git_write_enabled,
                     "privileged":c.privileged_enabled,
-                    "user_service_control":bool(c.user_service_units)},
+                    "user_service_control":bool(c.user_service_units),
+                    "serial":bool(c.serial_ports) and c.terminal_enabled,
+                    "journal":bool(c.journal_units),"docker":c.docker_enabled,
+                    "debugger":bool(c.debug_commands) and c.terminal_enabled,
+                    "background_copy":self.config_path is not None and c.ad_hoc_enabled and c.role=="admin"},
                 "tunnel_reference":{"checked_date":"2026-12-14","request_deadline_seconds":120,
                     "serialized_envelope_bytes":10485760,"requests_per_minute":600,
                     "pending_queue":1000,"source":"https://developers.openai.com/api/docs/guides/secure-mcp-tunnels"},
                 "agent_budgets":{"direct_command_seconds":60,"copy_seconds":55,
                     "batch_seconds":45,"binary_chunk_bytes":131072,
                     "copy_bytes":4194304,"resumable_file_bytes":1073741824,
+                    "background_copy_bytes":1073741824,"tree_copy_bytes":67108864,
                     "job_max_seconds":21600,"privileged_review_seconds":300,
                     "recommended_status_poll_seconds":2},
                 "operation_id":self.audit.record("capabilities","ok",started)}
+
+    def file_stat(self,path: str,workspace: str="sandbox",device_id: str | None=None) -> dict:
+        from .tree_ops import file_stat
+        started=self._guard("file_stat","viewer",device_id)
+        with self._file_area(workspace) as area:result=file_stat(area,path)
+        result["operation_id"]=self.audit.record("file_stat","ok",started)
+        return result
+
+    def tree_change(self,source: str,target: str,action: str,dry_run: bool=True,
+                    workspace: str="sandbox",device_id: str | None=None) -> dict:
+        from .tree_ops import tree_operation
+        from contextlib import ExitStack
+        started=self._guard("tree_change","operator",device_id)
+        with self._file_area(workspace,writing=True) as area, ExitStack() as stack:
+            for path in sorted({"/".join(area.parts(source)),"/".join(area.parts(target))}):
+                stack.enter_context(self.coordinator.file(str(area.root),path))
+            result=tree_operation(area,source,target,action,dry_run)
+        result["operation_id"]=self.audit.record("tree_change",result["phase"],started)
+        return result
+
+    def copy_file_start(self,source_path: str,target_path: str,
+                        source_device: str | None=None,target_device: str | None=None,
+                        source_workspace: str="sandbox",target_workspace: str="sandbox",
+                        expected_existing_sha256: str | None=None,timeout: int=3600,
+                        idempotency_key: str | None=None) -> dict:
+        import sys,json,re
+        from pathlib import Path
+        started=self._guard("copy_file_start","admin",None)
+        if not self.config.ad_hoc_enabled or self.config_path is None:
+            raise PermissionError("Background copy requires admin/ad-hoc and a file-backed profile")
+        if type(timeout) is not int or not 30<=timeout<=21600:
+            raise ValueError("Invalid copy deadline")
+        for dev in (source_device,target_device):
+            if dev is not None and dev!=self.config.device_id and dev not in self.config.peers:
+                raise ValueError("Unknown registered device")
+        for ws in (source_workspace,target_workspace):
+            if not isinstance(ws,str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}",ws):
+                raise ValueError("Invalid workspace")
+        if expected_existing_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}",expected_existing_sha256):
+            raise ValueError("Invalid expected SHA-256")
+        source_path="/".join(SafeFiles.parts(source_path))
+        target_path="/".join(SafeFiles.parts(target_path))
+        if (source_device or self.config.device_id,source_workspace,source_path)==(target_device or self.config.device_id,target_workspace,target_path):
+            raise ValueError("Source equals target")
+        request={"source_path":source_path,"target_path":target_path,"source_device":source_device,
+            "target_device":target_device,"source_workspace":source_workspace,"target_workspace":target_workspace,
+            "expected_existing_sha256":expected_existing_sha256,"deadline":timeout-5}
+        result=self.jobs.start([sys.executable,str(Path(__file__).with_name("copy_worker.py")),
+            str(Path(self.config_path).absolute()),json.dumps(request,ensure_ascii=False)],
+            str(self.config.root),timeout_seconds=timeout,task_label="background-file-copy",
+            idempotency_key=idempotency_key)
+        result["operation_id"]=self.audit.record("copy_file_start","ok",started)
+        return result
+
+    def process_list(self,limit: int=50,sort: str="rss",device_id: str | None=None) -> dict:
+        from .process_ops import process_list
+        started=self._guard("process_list","viewer",device_id)
+        result=process_list(limit,sort)
+        result["operation_id"]=self.audit.record("process_list","ok",started)
+        return result
+
+    async def journal_tail(self,unit: str,lines: int=30,user: bool=True,
+                           workspace: str="sandbox",device_id: str | None=None) -> dict:
+        self._guard("journal_tail","admin",device_id)
+        if not self.config.ad_hoc_enabled or unit not in self.config.journal_units:
+            raise PermissionError("Journal unit not explicitly approved")
+        if not 1<=lines<=100:raise ValueError("Invalid journal line limit")
+        argv=["/usr/bin/journalctl","--no-pager","--output=short-iso","--lines="+str(lines)]
+        argv+=["--user","--unit="+unit] if user else ["--unit="+unit]
+        return await self.run_argv(argv,workspace=workspace,timeout=10,device_id=device_id)
+
+    def journal_follow(self,unit: str,user: bool=True,timeout: int=300,
+                       workspace: str="sandbox",device_id: str | None=None) -> dict:
+        self._guard("journal_follow","admin",device_id)
+        if not self.config.ad_hoc_enabled or unit not in self.config.journal_units:
+            raise PermissionError("Journal unit not explicitly approved")
+        if type(timeout) is not int or not 10<=timeout<=3600:
+            raise ValueError("Journal follow timeout must be 10–3600 seconds")
+        argv=["/usr/bin/journalctl","--no-pager","--output=short-iso","--lines=0","--follow"]
+        argv+=["--user","--unit="+unit] if user else ["--unit="+unit]
+        return self.start_job(argv,workspace=workspace,timeout_seconds=timeout,
+                              task_label="journal-follow",device_id=device_id)
+
+    async def docker_diagnostics(self,action: str,container: str="",lines: int=30,
+                                  workspace: str="sandbox",device_id: str | None=None) -> dict:
+        self._guard("docker_diagnostics","admin",device_id)
+        if not self.config.docker_enabled or not self.config.ad_hoc_enabled:
+            raise PermissionError("Docker requires explicit owner opt-in")
+        if action in {"list","status"}:
+            return await self.docker_control(action,container,workspace,device_id)
+        if container not in self.config.docker_containers:
+            raise PermissionError("Container not approved")
+        from pathlib import Path
+        rootless=Path(f"/run/user/{os.getuid()}/docker.sock")
+        endpoint=str(rootless) if rootless.is_socket() else "/var/run/docker.sock"
+        argv=["/usr/bin/docker","--host","unix://"+endpoint]
+        if action=="logs" and 1<=lines<=100:
+            argv+=["logs","--tail",str(lines),"--timestamps","--",container]
+        elif action=="stats":
+            argv+=["stats","--no-stream","--format","{{.Name}} {{.CPUPerc}} {{.MemUsage}} {{.NetIO}}","--",container]
+        else:raise ValueError("Unknown Docker diagnostic or invalid line limit")
+        return await self.run_argv(argv,workspace=workspace,timeout=15,device_id=device_id)
+
+    async def docker_control(self,action: str,container: str="",workspace: str="sandbox",
+                              device_id: str | None=None) -> dict:
+        self._guard("docker_control","admin",device_id)
+        if not self.config.docker_enabled or not self.config.ad_hoc_enabled:
+            raise PermissionError("Docker requires explicit owner opt-in")
+        from pathlib import Path
+        rootless=Path(f"/run/user/{os.getuid()}/docker.sock")
+        endpoint=str(rootless) if rootless.is_socket() else "/var/run/docker.sock"
+        argv=["/usr/bin/docker","--host","unix://"+endpoint]
+        if action=="list" and not container:
+            argv+=["ps","-a","--format","{{.Names}}\t{{.Image}}\t{{.Status}}"]
+        elif action in {"start","stop","restart","status"} and container in self.config.docker_containers:
+            argv+=(["inspect","--type","container","--format","{{.State.Status}}","--",container] if action=="status"
+                   else [action,"--",container])
+        else:raise ValueError("Unknown or unapproved Docker operation")
+        from .resources import shared_lease
+        with shared_lease("docker:"+ (container or "inventory")):
+            return await self.run_argv(argv,workspace=workspace,timeout=45,device_id=device_id)
+
+    def serial_start(self,port: str,baud: int=115200,timeout: int=3600,
+                     workspace: str="sandbox",device_id: str | None=None) -> dict:
+        import sys
+        from pathlib import Path
+        from .resources import normalize_resource
+        from .serial_bridge import BAUDS
+        self._guard("serial_start","admin",device_id)
+        if port not in self.config.serial_ports or baud not in BAUDS:
+            raise PermissionError("Serial port not approved or baud unsupported")
+        resource=normalize_resource("serial:"+port)
+        resolved=str(Path(port).resolve(strict=True))
+        import re
+        if not re.fullmatch(r"/dev/tty(?:USB|ACM|S|AMA|THS)[0-9]+",resolved):
+            raise PermissionError("Serial alias must resolve to a supported tty")
+        return self.terminal_start([sys.executable,str(Path(__file__).with_name("serial_bridge.py")),
+                                    resolved,str(baud)],workspace=workspace,timeout=timeout,
+                                    resource=resource,device_id=device_id)
+
+    def debug_profiles(self,device_id: str | None=None) -> dict:
+        started=self._guard("debug_profiles","admin",device_id)
+        return {"profiles":[{"name":n,"summary":self.config.commands[n].summary}
+                for n in self.config.debug_commands],
+                "operation_id":self.audit.record("debug_profiles","ok",started)}
+
+    def debug_start(self,profile: str,timeout: int=3600,workspace: str="sandbox",
+                    device_id: str | None=None) -> dict:
+        self._guard("debug_start","admin",device_id)
+        if profile not in self.config.debug_commands:
+            raise PermissionError("Debug profile not approved by owner")
+        return self.terminal_start(list(self.config.commands[profile].argv),workspace=workspace,
+            timeout=timeout,resource="hardware-debug",device_id=device_id)
 
     def network_inventory(self, device_id: str | None = None) -> dict:
         from .diagnostics import network_inventory
