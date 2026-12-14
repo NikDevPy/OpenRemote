@@ -81,6 +81,49 @@ class HardwareResult(TypedDict):
     serial: list[dict]
     operation_id: str
 
+class ArchiveListResult(TypedDict):
+    entries: list[dict]
+    expanded_bytes: int
+    operation_id: str
+
+class ArchiveCreateResult(TypedDict):
+    created: bool
+    files: int
+    input_bytes: int
+    archive_bytes: int
+    operation_id: str
+
+class ArchiveExtractResult(TypedDict):
+    phase: str
+    entries: int
+    files_written: int
+    expanded_bytes: int
+    operation_id: str
+
+class BatchReadResult(TypedDict):
+    items: list[dict]
+    bytes_read: int
+    operation_id: str
+
+class BatchEditResult(TypedDict):
+    items: list[dict]
+    phase: str
+    applied: int
+    operation_id: str
+
+class DirectoryResult(TypedDict):
+    created: bool
+    operation_id: str
+
+class NetworkResult(TypedDict):
+    interfaces: list[dict]
+    operation_id: str
+
+class GPUResult(TypedDict):
+    drm: list[dict]
+    nvidia: list[dict]
+    operation_id: str
+
 class SearchResult(TypedDict):
     matches: list[dict]
     scanned: int
@@ -331,6 +374,17 @@ class Server:
         # Назначение команды задаётся локальной политикой и может быть необратимым.
         command_write = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
         self.mcp.tool(annotations=read)(self.system_info)
+        self.mcp.tool(annotations=read)(self.archive_list)
+        self.mcp.tool(annotations=write)(self.archive_create)
+        self.mcp.tool(annotations=write)(self.archive_extract)
+        self.mcp.tool(annotations=read)(self.batch_read)
+        self.mcp.tool(annotations=replace_write)(self.batch_edit)
+        self.mcp.tool(annotations=write)(self.make_directory)
+        self.mcp.tool(annotations=command_write)(self.git_change)
+        self.mcp.tool(annotations=command_write)(self.service_control)
+        self.mcp.tool(annotations=read)(self.network_inventory)
+        self.mcp.tool(annotations=read)(self.gpu_metrics)
+
         self.mcp.tool(annotations=read)(self.hardware_inventory)
         self.mcp.tool(annotations=command_write)(self.terminal_start)
         self.mcp.tool(annotations=read)(self.terminal_list)
@@ -424,6 +478,57 @@ class Server:
     async def terminal_purge(self, terminal_id: str, device_id: str | None = None) -> TerminalPurgeResult:
         """Remove retained output/state of a finished PTY. Cannot purge active sessions."""
         return await self.router.call("terminal_purge", {"terminal_id":terminal_id}, device_id)
+
+    async def archive_list(self, path: str, workspace: str = "sandbox",
+                           device_id: str | None = None) -> ArchiveListResult:
+        """Inspect safe ZIP entries; reject traversal, links, duplicate paths and excessive expanded size."""
+        return await self.router.call("archive_list", {"path":path,"workspace":workspace}, device_id)
+
+    async def archive_create(self, path: str, files: list[str], workspace: str = "sandbox",
+                             device_id: str | None = None) -> ArchiveCreateResult:
+        """Create a new ZIP from explicit regular files, up to 256 entries and 64 MiB. Never overwrite."""
+        return await self.router.call("archive_create", {"path":path,"files":files,"workspace":workspace}, device_id)
+
+    async def archive_extract(self, path: str, destination: str, dry_run: bool = True,
+                              workspace: str = "sandbox", device_id: str | None = None) -> ArchiveExtractResult:
+        """Validate and extract a safe ZIP into a new directory. Default dry run. A partial failure may leave completed files; never overwrite existing files."""
+        return await self.router.call("archive_extract", {"path":path,"destination":destination,
+            "dry_run":dry_run,"workspace":workspace}, device_id)
+
+    async def batch_read(self, paths: list[str], workspace: str = "sandbox",
+                         device_id: str | None = None) -> BatchReadResult:
+        """Read up to 16 UTF-8 files, including SHA-256, with bounded total output."""
+        return await self.router.call("batch_read", {"paths":paths,"workspace":workspace}, device_id)
+
+    async def batch_edit(self, edits: list[dict], dry_run: bool = True,
+                         workspace: str = "sandbox", device_id: str | None = None) -> BatchEditResult:
+        """Preflight up to 16 edits. Each contains path, content and expected_sha256 (null for create). Default dry run. Apply is not an all-files transaction; inspect phase and item statuses."""
+        return await self.router.call("batch_edit", {"edits":edits,"dry_run":dry_run,"workspace":workspace}, device_id)
+
+    async def make_directory(self, path: str, workspace: str = "sandbox",
+                             device_id: str | None = None) -> DirectoryResult:
+        """Create one directory inside an approved writable workspace; existing parent required."""
+        return await self.router.call("make_directory", {"path":path,"workspace":workspace}, device_id)
+
+    async def git_change(self, action: str, path: str = ".", files: list[str] | None = None,
+                         message: str = "", branch: str = "", workspace: str = "sandbox",
+                         device_id: str | None = None) -> CommandResult:
+        """Explicit local stage, commit, branch_create or switch at repository root; no force/push. Commit includes all staged files. Requires admin and owner git_write_enabled/ad_hoc_enabled."""
+        return await self.router.call("git_change", {"action":action,"path":path,"files":files,
+             "message":message,"branch":branch,"workspace":workspace}, device_id)
+
+    async def service_control(self, unit: str, action: str, workspace: str = "sandbox",
+                              device_id: str | None = None) -> CommandResult:
+        """Request start, stop or restart of an explicitly owner-allowed systemd user unit. Asynchronous systemd request; poll service_status to verify completion."""
+        return await self.router.call("service_control", {"unit":unit,"action":action,"workspace":workspace}, device_id)
+
+    async def network_inventory(self, device_id: str | None = None) -> NetworkResult:
+        """Read local network interfaces, IP addresses and counters. No remote probes or packet capture."""
+        return await self.router.call("network_inventory", {}, device_id)
+
+    async def gpu_metrics(self, device_id: str | None = None) -> GPUResult:
+        """Read supported local DRM and NVIDIA metrics; unavailable sensors are omitted or null."""
+        return await self.router.call("gpu_metrics", {}, device_id)
 
     async def host_metrics(self, workspace: str = "sandbox", device_id: str | None = None) -> HostMetricsResult:
         """CPU count, load, memory, uptime and workspace disk usage."""
@@ -737,6 +842,8 @@ def main() -> None:
                 "workspaces": sorted(config.workspaces),
                 "ad_hoc_enabled": config.ad_hoc_enabled,
                 "terminal_enabled": config.terminal_enabled,
+                "git_write_enabled": config.git_write_enabled,
+                "user_service_units": list(config.user_service_units),
                 "ready": True
             }, ensure_ascii=False, indent=2))
             return

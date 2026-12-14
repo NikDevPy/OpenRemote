@@ -156,6 +156,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     "system_info", "probe_device", "list_devices", "list_workspaces",
                     "list_files", "read_text", "write_text", "replace_text",
                     "search_files", "host_metrics", "git_inspect", "service_status",
+                    "archive_list", "archive_create", "archive_extract",
+                    "batch_read", "batch_edit", "make_directory", "git_change", "service_control",
+                    "network_inventory", "gpu_metrics",
                     "hardware_inventory", "terminal_start", "terminal_list", "terminal_status",
                     "terminal_read", "terminal_write", "terminal_resize", "terminal_close", "terminal_purge",
                     "execute_command", "run_argv", "preview_command", "audit_tail",
@@ -189,6 +192,20 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 inventory = await session.call_tool("hardware_inventory", {})
                 self.assertFalse(inventory.isError)
                 self.assertIn("serial", inventory.structuredContent)
+                batch = await session.call_tool("batch_read", {"paths": ["roundtrip.txt"]})
+                self.assertFalse(batch.isError)
+                self.assertEqual(batch.structuredContent["items"][0]["content"], "works")
+                preview = await session.call_tool("batch_edit", {"edits": [{"path": "new.txt", "content": "ok", "expected_sha256": None}]})
+                self.assertFalse(preview.isError)
+                self.assertEqual(preview.structuredContent["phase"], "dry_run")
+                packed = await session.call_tool("archive_create", {"path": "test.zip", "files": ["roundtrip.txt"]})
+                self.assertFalse(packed.isError, str(packed.content))
+                unpacked = await session.call_tool("archive_extract", {"path": "test.zip", "destination": "extracted", "dry_run": False})
+                self.assertFalse(unpacked.isError, str(unpacked.content))
+                self.assertEqual(unpacked.structuredContent["files_written"], 1)
+                net = await session.call_tool("network_inventory", {})
+                self.assertFalse(net.isError)
+                self.assertIn("interfaces", net.structuredContent)
                 blocked = await session.call_tool("terminal_list", {})
                 self.assertTrue(blocked.isError)
                 result = await session.call_tool("execute_command", {"command_id": "python-version"})

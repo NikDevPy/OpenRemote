@@ -151,6 +151,103 @@ class SafeFiles:
             os.close(fd)
         return {"matches": hits, "scanned": scanned, "bytes_read": bytes_read, "truncated": truncated}
 
+    def make_directory(self, path: str) -> dict:
+        parts = self.parts(path)
+        fd = self.parent_fd(parts)
+        try:
+            os.mkdir(parts[-1], mode=0o700, dir_fd=fd)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return {"created": True}
+
+    def batch_read(self, paths: list[str]) -> dict:
+        if not 1 <= len(paths) <= 16:
+            raise ValueError("Batch accepts 1–16 paths")
+        items, total = [], 0
+        for path in paths:
+            self.parts(path)
+            try:
+                result = self.read_text(path)
+                if total + result["size"] > 256 * 1024:
+                    items.append({"path": path, "status": "output_limit"})
+                    continue
+                total += result["size"]
+                items.append({"path": path, "status": "ok", **result})
+            except (OSError, ValueError, UnicodeError):
+                items.append({"path": path, "status": "unavailable"})
+        return {"items": items, "bytes_read": total}
+
+    def batch_edit(self, edits: list[dict], coordinator, dry_run: bool = True) -> dict:
+        """Preflight every CAS edit, then apply under the same advisory locks.
+        Each file is replaced atomically; the entire batch is not a transaction.
+        """
+        from contextlib import ExitStack
+        if not 1 <= len(edits) <= 16:
+            raise ValueError("Batch accepts 1–16 edits")
+        entries, names, size = [], set(), 0
+        for edit in edits:
+            if not isinstance(edit, dict) or set(edit) != {"path", "content", "expected_sha256"}:
+                raise ValueError("Each edit requires path, content and expected_sha256")
+            path = "/".join(self.parts(edit["path"]))
+            content, expected = edit["content"], edit["expected_sha256"]
+            if path in names or not isinstance(content, str):
+                raise ValueError("Duplicate path or invalid content")
+            if expected is not None and (not isinstance(expected, str) or len(expected) != 64
+                    or any(c not in "0123456789abcdef" for c in expected)):
+                raise ValueError("Invalid expected SHA-256")
+            n = len(content.encode("utf-8"))
+            if n > self.MAX_TEXT or size+n > 256*1024:
+                raise ValueError("Batch input exceeds limits")
+            size += n
+            names.add(path)
+            entries.append((path,content,expected))
+        results = []
+        with ExitStack() as stack:
+            for path in sorted(names):
+                stack.enter_context(coordinator.file(str(self.root), path))
+            for path, content, expected in entries:
+                status = "ready"
+                try:
+                    if expected is None:
+                        parts = self.parts(path)
+                        fd = self.parent_fd(parts)
+                        try:
+                            try:
+                                os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
+                                status = "exists"
+                            except FileNotFoundError:
+                                pass
+                        finally:
+                            os.close(fd)
+                    else:
+                        old = self.read_text(path)
+                        if old["sha256"] != expected:
+                            status = "hash_mismatch"
+                except (OSError, ValueError, UnicodeError):
+                    status = "unavailable"
+                results.append({"path":path, "status":status})
+            if any(r["status"] != "ready" for r in results):
+                return {"phase":"preflight_failed","items":results,"applied":0}
+            if dry_run:
+                return {"phase":"dry_run","items":results,"applied":0}
+            applied = 0
+            for i,(path,content,expected) in enumerate(entries):
+                try:
+                    if expected is None:
+                        self.write_text(path,content)
+                    else:
+                        self.replace_text(path,content,expected)
+                    results[i]["status"] = "applied"
+                    results[i]["sha256"] = hashlib.sha256(content.encode()).hexdigest()
+                    applied += 1
+                except (OSError, ValueError, UnicodeError):
+                    results[i]["status"] = "failed"
+                    for later in results[i+1:]:
+                        later["status"] = "not_attempted"
+                    return {"phase":"partial_failure","items":results,"applied":applied}
+        return {"phase":"applied","items":results,"applied":applied}
+
     def read_text(self, path: str) -> dict:
         parts = self.parts(path)
         parent_fd = self.parent_fd(parts)

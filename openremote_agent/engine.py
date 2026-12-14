@@ -238,6 +238,20 @@ class Agent:
                     continue
         return {"usb":usb,"serial":ports[:256],"operation_id":self.audit.record("hardware_inventory","ok",started)}
 
+    def network_inventory(self, device_id: str | None = None) -> dict:
+        from .diagnostics import network_inventory
+        started = self._guard("network_inventory", "viewer", device_id)
+        result = network_inventory()
+        result["operation_id"] = self.audit.record("network_inventory", "ok", started)
+        return result
+
+    def gpu_metrics(self, device_id: str | None = None) -> dict:
+        from .diagnostics import gpu_metrics
+        started = self._guard("gpu_metrics", "viewer", device_id)
+        result = gpu_metrics()
+        result["operation_id"] = self.audit.record("gpu_metrics", "ok", started)
+        return result
+
     def host_metrics(self, workspace: str = "sandbox", device_id: str | None = None) -> dict:
         """Small, read-only host snapshot; no process arguments or environment."""
         import shutil
@@ -257,6 +271,61 @@ class Agent:
                 "memory_bytes": memory, "disk_bytes": {"total": disk.total, "used": disk.used, "free": disk.free},
                 "operation_id": self.audit.record("host_metrics", "ok", started)}
 
+    def _git_path(self, path: str, workspace: str, writing: bool = False):
+        try:
+            with self._file_area(workspace, writing=writing) as area:
+                fd = area._directory_fd(path)
+                os.close(fd)
+                root = area.root if path == "." else area.root.joinpath(*area.parts(path))
+                return root
+        except (ValueError, OSError, PermissionError):
+            raise ValueError("Git path outside approved workspace or unavailable") from None
+
+    async def git_change(self, action: str, path: str = ".", files: list[str] | None = None,
+                         message: str = "", branch: str = "", workspace: str = "sandbox",
+                         device_id: str | None = None) -> dict:
+        """Local Git writes, explicitly enabled by the owner; never force or push."""
+        import re
+        self._guard("git_change", "admin", device_id)
+        if not (self.config.ad_hoc_enabled and self.config.git_write_enabled):
+            raise PermissionError("git_write_enabled and ad_hoc_enabled are required")
+        root = self._git_path(path, workspace, writing=True)
+        probe = await self.run_argv(["/usr/bin/git", "-C", str(root), "rev-parse", "--show-toplevel"],
+                                    workspace=workspace, timeout=5, device_id=device_id)
+        if probe["exit_code"] != 0 or os.path.realpath(probe["stdout"].strip()) != str(root.resolve()):
+            raise ValueError("Git writes require the repository root within the approved workspace")
+        args = ["/usr/bin/git", "--no-pager", "--literal-pathspecs", "-c",
+                "core.fsmonitor=false", "-C", str(root)]
+        if action == "stage":
+            if not files or len(files) > 24 or message or branch:
+                raise ValueError("stage requires 1–24 explicit paths")
+            paths = ["/".join(SafeFiles.parts(f)) for f in files]
+            # Require existing parent directories without symlink traversal.
+            with self._file_area(workspace, writing=True) as area:
+                for item in paths:
+                    relative = item if path == "." else "/".join(SafeFiles.parts(path))+"/"+item
+                    fd = area.parent_fd(area.parts(relative))
+                    os.close(fd)
+            args += ["add", "--", *paths]
+        elif action == "commit":
+            if not message.strip() or len(message.encode()) > 1024 or "\x00" in message or files or branch:
+                raise ValueError("commit requires a bounded nonempty message")
+            args += ["commit", "-m", message]
+        elif action in {"branch_create", "switch"}:
+            if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,100}", branch)
+                    or branch in {"HEAD","@"} or files or message):
+                raise ValueError("Invalid branch")
+            args += ["branch", branch] if action == "branch_create" else ["switch", "--no-guess", branch]
+        else:
+            raise ValueError("Unknown Git action")
+        # Git's own locks remain authoritative; named lease prevents cooperating
+        # operations in the same repository root across account profiles.
+        import hashlib
+        from .resources import shared_lease
+        resource = "git:" + hashlib.sha256(os.fsencode(root.resolve())).hexdigest()
+        with shared_lease(resource):
+            return await self.run_argv(args, workspace=workspace, timeout=30, device_id=device_id)
+
     async def git_inspect(self, path: str = ".", mode: str = "status", workspace: str = "sandbox",
                           device_id: str | None = None) -> dict:
         """Fixed Git diagnostics, retaining admin/ad-hoc command policy."""
@@ -267,6 +336,9 @@ class Agent:
             "status": ["status", "--short", "--branch", "--untracked-files=normal"],
             "diff": ["diff", "--no-ext-diff", "--no-textconv", "--stat"],
             "staged": ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--stat"],
+            "diff_patch": ["diff", "--no-ext-diff", "--no-textconv", "--"],
+            "staged_patch": ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--"],
+            "head": ["rev-parse", "--verify", "HEAD"],
             "log": ["log", "-n", "20", "--oneline", "--no-decorate"],
             "branches": ["branch", "--no-color", "--list"],
         }
@@ -301,6 +373,21 @@ class Agent:
                     "/usr/bin/systemctl", "--user"]
         argv += ["show", "--no-pager", "--property=Id,LoadState,ActiveState,SubState,MainPID,Result", unit]
         return await self.run_argv(argv, workspace=workspace, timeout=10, device_id=device_id)
+
+    async def service_control(self, unit: str, action: str, workspace: str = "sandbox",
+                              device_id: str | None = None) -> dict:
+        self._guard("service_control", "admin", device_id)
+        if not self.config.ad_hoc_enabled or unit not in self.config.user_service_units:
+            raise PermissionError("User unit must be explicitly permitted by the owner")
+        if action not in {"start", "stop", "restart"}:
+            raise ValueError("Only start, stop and restart are supported")
+        runtime = "/run/user/" + str(os.getuid())
+        from .resources import shared_lease
+        with shared_lease("systemd:" + unit):
+            return await self.run_argv(["/usr/bin/env", "XDG_RUNTIME_DIR="+runtime,
+                "DBUS_SESSION_BUS_ADDRESS=unix:path="+runtime+"/bus", "/usr/bin/systemctl",
+                "--user", "--no-block", action, unit], workspace=workspace,
+                timeout=15, device_id=device_id)
 
     def list_devices(self) -> dict:
         started = self._guard("list_devices", "viewer", None)
@@ -353,6 +440,60 @@ class Agent:
             self.audit.record("search_files", "denied", started)
             raise ValueError("Search denied or invalid options") from None
         result["operation_id"] = self.audit.record("search_files", "ok", started)
+        return result
+
+    def archive_list(self, path: str, workspace: str = "sandbox",
+                     device_id: str | None = None) -> dict:
+        from .archives import archive_list
+        started = self._guard("archive_list","viewer",device_id)
+        with self._file_area(workspace) as area:
+            result = archive_list(area,path)
+        result["operation_id"] = self.audit.record("archive_list","ok",started)
+        return result
+
+    def archive_create(self, path: str, files: list[str], workspace: str = "sandbox",
+                       device_id: str | None = None) -> dict:
+        from .archives import archive_create
+        started = self._guard("archive_create","operator",device_id)
+        with self._file_area(workspace, writing=True) as area:
+            with self.coordinator.file(str(area.root),path):
+                result = archive_create(area,path,files)
+        result["operation_id"] = self.audit.record("archive_create","ok",started)
+        return result
+
+    def archive_extract(self, path: str, destination: str, dry_run: bool = True,
+                        workspace: str = "sandbox", device_id: str | None = None) -> dict:
+        from .archives import archive_extract
+        started = self._guard("archive_extract","operator",device_id)
+        with self._file_area(workspace, writing=True) as area:
+            with self.coordinator.file(str(area.root),destination):
+                result = archive_extract(area,path,destination,dry_run)
+        result["operation_id"] = self.audit.record("archive_extract",result["phase"],started)
+        return result
+
+    def batch_read(self, paths: list[str], workspace: str = "sandbox",
+                   device_id: str | None = None) -> dict:
+        started = self._guard("batch_read", "viewer", device_id)
+        with self._file_area(workspace) as area:
+            result = area.batch_read(paths)
+        result["operation_id"] = self.audit.record("batch_read","ok",started)
+        return result
+
+    def batch_edit(self, edits: list[dict], dry_run: bool = True, workspace: str = "sandbox",
+                   device_id: str | None = None) -> dict:
+        started = self._guard("batch_edit", "operator", device_id)
+        with self._file_area(workspace, writing=True) as area:
+            result = area.batch_edit(edits, self.coordinator, dry_run)
+        result["operation_id"] = self.audit.record("batch_edit",result["phase"],started)
+        return result
+
+    def make_directory(self, path: str, workspace: str = "sandbox",
+                       device_id: str | None = None) -> dict:
+        started = self._guard("make_directory", "operator", device_id)
+        with self._file_area(workspace, writing=True) as area:
+            with self.coordinator.file(str(area.root),path):
+                result = area.make_directory(path)
+        result["operation_id"] = self.audit.record("make_directory","ok",started)
         return result
 
     def read_text(self, path: str, device_id: str | None = None,
