@@ -134,9 +134,14 @@ class CopyFileResult(TypedDict):
     target_device: str
     operation_id: str
 
+class DiagnosticResult(TypedDict):
+    data: dict
+    operation_id: str
+
 class BatchQueryResult(TypedDict):
     items: list[dict]
     output_bytes: int
+    duration_ms: float
     operation_id: str
 
 class ArchiveListResult(TypedDict):
@@ -443,11 +448,38 @@ from .engine import Agent
 from .router import Router
 
 
+class OpenRemoteMCP(FastMCP):
+    """Preserve native MCP isError and add machine-readable permission errors."""
+    def __init__(self, agent, *args, **kwargs):
+        self.agent_for_errors=agent
+        super().__init__(*args,**kwargs)
+
+    async def call_tool(self,name,arguments):
+        import re
+        from mcp.types import CallToolResult, TextContent
+        started=time.monotonic()
+        try:
+            return await super().call_tool(name,arguments)
+        except Exception as exc:
+            err=exc
+            seen=set()
+            while err is not None and id(err) not in seen:
+                seen.add(id(err))
+                if isinstance(err,PermissionError):
+                    message=str(err)[:400]
+                    match=re.search(r"operation_id=([0-9a-f-]{36})",message)
+                    op=match.group(1) if match else self.agent_for_errors.audit.record(name,"forbidden",started)
+                    detail={"code":"PERMISSION_DENIED","operation_id":op,"message":message}
+                    return CallToolResult(isError=True,structuredContent={"error":detail},
+                        content=[TextContent(type="text",text=json.dumps(detail,ensure_ascii=False))])
+                err=err.__cause__ or err.__context__
+            raise
+
 class Server:
     def __init__(self, agent: Agent):
         self.agent = agent
         self.router = Router(agent)
-        self.mcp = FastMCP(
+        self.mcp = OpenRemoteMCP(agent,
             "OpenRemote", host="127.0.0.1", port=8766,
             stateless_http=True, json_response=True,
             instructions=(
@@ -472,6 +504,15 @@ class Server:
         # Назначение команды задаётся локальной политикой и может быть необратимым.
         command_write = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
         self.mcp.tool(annotations=read)(self.system_info)
+        self.mcp.tool(annotations=read)(self.cpu_inventory)
+        self.mcp.tool(annotations=read)(self.disk_inventory)
+        self.mcp.tool(annotations=read)(self.disk_health)
+        self.mcp.tool(annotations=read)(self.thermal_metrics)
+        self.mcp.tool(annotations=read)(self.memory_inventory)
+        self.mcp.tool(annotations=read)(self.list_commands)
+        self.mcp.tool(annotations=read)(self.tunnel_metrics)
+        self.mcp.tool(annotations=read)(self.privileged_diagnostics)
+
         self.mcp.tool(annotations=read)(self.file_stat)
         self.mcp.tool(annotations=replace_write)(self.tree_change)
         self.mcp.tool(annotations=read)(self.process_list)
@@ -746,6 +787,38 @@ class Server:
         """Queue background copy up to 1 GiB and 6h between registered devices. SHA-256 verified; use job_snapshot and cancel_job. No bytes returned to chat. Admin/ad-hoc required."""
         return self.agent.copy_file_start(source_path,target_path,source_device,target_device,
             source_workspace,target_workspace,expected_existing_sha256,timeout,idempotency_key)
+
+    async def cpu_inventory(self, device_id: str | None = None) -> DiagnosticResult:
+        """CPU model, topology and current frequency when exposed by Linux."""
+        return await self.router.call("cpu_inventory", {}, device_id)
+
+    async def disk_inventory(self, device_id: str | None = None) -> DiagnosticResult:
+        """Local block devices, sizes and models; no mounting or modification."""
+        return await self.router.call("disk_inventory", {}, device_id)
+
+    async def disk_health(self, device: str, device_id: str | None = None) -> DiagnosticResult:
+        """Read SMART health for an existing whole disk by name, without sudo. May return unavailable."""
+        return await self.router.call("disk_health", {"device":device}, device_id)
+
+    async def thermal_metrics(self, device_id: str | None = None) -> DiagnosticResult:
+        """Read local hwmon temperature sensors."""
+        return await self.router.call("thermal_metrics", {}, device_id)
+
+    async def memory_inventory(self, device_id: str | None = None) -> DiagnosticResult:
+        """Memory totals and EDAC module details if available."""
+        return await self.router.call("memory_inventory", {}, device_id)
+
+    async def list_commands(self, device_id: str | None = None) -> DiagnosticResult:
+        """List owner-configured command names, summaries and risk, not argv."""
+        return await self.router.call("list_commands", {}, device_id)
+
+    async def tunnel_metrics(self, device_id: str | None = None) -> DiagnosticResult:
+        """Summarize recent local audit timings and outcomes. Not hosted RTT or live quota."""
+        return await self.router.call("tunnel_metrics", {}, device_id)
+
+    async def privileged_diagnostics(self, device_id: str | None = None) -> DiagnosticResult:
+        """Read native authorization prerequisites and owner policy; does not launch a dialog."""
+        return await self.router.call("privileged_diagnostics", {}, device_id)
 
     async def network_inventory(self, device_id: str | None = None) -> NetworkResult:
         """Read local network interfaces, IP addresses and counters. No remote probes or packet capture."""

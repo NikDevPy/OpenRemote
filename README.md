@@ -105,6 +105,9 @@ See the [quickstart](docs/QUICKSTART.md) for the remaining steps. Never copy som
 
 ## MCP tools
 
+Version **0.8.1** exposes **92 MCP tools**. See [0.8.1 release notes](docs/RELEASE_081.md) for diagnostic additions, effective workspace permissions and release checks. The table below describes the core commands; the extended families are documented in [engineering tools](docs/ENGINEERING_TOOLS.md), [development tools](docs/DEVELOPMENT_TOOLS.md), [gateway and desktop](docs/GATEWAY_DESKTOP.md), [terminals](docs/TERMINALS.md) and [local privileged operations](docs/PRIVILEGED_TUNNEL.md).
+
+
 | Tool | What it does | Access |
 | --- | --- | --- |
 | system_info | OS, architecture, and device ID | viewer |

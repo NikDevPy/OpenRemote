@@ -154,6 +154,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 tools = {t.name: t for t in (await session.list_tools()).tools}
                 self.assertEqual(set(tools), {
                     "system_info", "probe_device", "list_devices", "list_workspaces",
+                    "cpu_inventory", "disk_inventory", "disk_health", "thermal_metrics",
+                    "memory_inventory", "list_commands", "tunnel_metrics", "privileged_diagnostics",
                     "list_files", "read_text", "write_text", "replace_text",
                     "search_files", "host_metrics", "git_inspect", "service_status",
                     "copy_file", "batch_query",
@@ -226,6 +228,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 self.assertLessEqual(len(proc.structuredContent["processes"]), 2)
                 denied_root = await session.call_tool("privileged_request", {"action": "diagnostic"})
                 self.assertTrue(denied_root.isError)
+                self.assertEqual(denied_root.structuredContent["error"]["code"], "PERMISSION_DENIED")
+                self.assertTrue(denied_root.structuredContent["error"]["operation_id"])
                 net = await session.call_tool("network_inventory", {})
                 self.assertFalse(net.isError)
                 self.assertIn("interfaces", net.structuredContent)

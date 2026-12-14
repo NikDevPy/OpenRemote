@@ -185,8 +185,8 @@ class Agent:
             self.audit.record(operation, "unknown_device", started)
             raise ValueError("Устройство не зарегистрировано; удалённый транспорт не подключён")
         if ROLES[self.config.role] < ROLES[min_role]:
-            self.audit.record(operation, "forbidden", started)
-            raise PermissionError(f"Операция требует роли {min_role} или выше")
+            op_id = self.audit.record(operation, "forbidden", started)
+            raise PermissionError(f"PERMISSION_DENIED: Операция требует роли {min_role} или выше; operation_id={op_id}")
         return started
 
     def system_info(self, device_id: str | None = None) -> dict:
@@ -312,7 +312,7 @@ class Agent:
     def capabilities(self, device_id: str | None = None) -> dict:
         started=self._guard("capabilities","viewer",device_id)
         c=self.config
-        return {"device_id":c.device_id,"role":c.role,"version":"0.8.0",
+        return {"device_id":c.device_id,"role":c.role,"version":"0.8.1",
                 "features":{"ad_hoc":c.ad_hoc_enabled,"desktop":c.desktop_enabled,
                     "desktop_input":c.desktop_input_enabled,"clipboard":c.desktop_clipboard_enabled,
                     "terminal":c.terminal_enabled,"git_write":c.git_write_enabled,
@@ -485,6 +485,54 @@ class Agent:
             raise PermissionError("Debug profile not approved by owner")
         return self.terminal_start(list(self.config.commands[profile].argv),workspace=workspace,
             timeout=timeout,resource="hardware-debug",device_id=device_id)
+
+    def cpu_inventory(self, device_id: str | None = None) -> dict:
+        started=self._guard("cpu_inventory","viewer",device_id)
+        from .extra_diagnostics import cpu_inventory
+        data=cpu_inventory()
+        return {"data":data,"operation_id":self.audit.record("cpu_inventory","ok",started)}
+
+    def disk_inventory(self, device_id: str | None = None) -> dict:
+        started=self._guard("disk_inventory","viewer",device_id)
+        from .extra_diagnostics import disk_inventory
+        data=disk_inventory()
+        return {"data":data,"operation_id":self.audit.record("disk_inventory","ok",started)}
+
+    def disk_health(self, device: str, device_id: str | None = None) -> dict:
+        started=self._guard("disk_health","viewer",device_id)
+        from .extra_diagnostics import disk_health
+        data=disk_health(device)
+        return {"data":data,"operation_id":self.audit.record("disk_health","ok",started)}
+
+    def thermal_metrics(self, device_id: str | None = None) -> dict:
+        started=self._guard("thermal_metrics","viewer",device_id)
+        from .extra_diagnostics import thermal_metrics
+        data=thermal_metrics()
+        return {"data":data,"operation_id":self.audit.record("thermal_metrics","ok",started)}
+
+    def memory_inventory(self, device_id: str | None = None) -> dict:
+        started=self._guard("memory_inventory","viewer",device_id)
+        from .extra_diagnostics import memory_inventory
+        data=memory_inventory()
+        return {"data":data,"operation_id":self.audit.record("memory_inventory","ok",started)}
+
+    def list_commands(self, device_id: str | None = None) -> dict:
+        started=self._guard("list_commands","viewer",device_id)
+        data={"commands":[{"name":n,"summary":c.summary,"risk":c.risk} for n,c in sorted(self.config.commands.items())][:64]}
+        return {"data":data,"operation_id":self.audit.record("list_commands","ok",started)}
+
+    def tunnel_metrics(self, device_id: str | None = None) -> dict:
+        started=self._guard("tunnel_metrics","viewer",device_id)
+        records=self.audit.tail(100)
+        times=[r["duration_ms"] for r in records]
+        data={"scope":"agent audit only; not hosted RTT or quota", "samples":len(records), "mean_agent_ms":round(sum(times)/len(times),2) if times else None,"outcomes":{k:sum(r["result"]==k for r in records) for k in sorted({r["result"] for r in records})}}
+        return {"data":data,"operation_id":self.audit.record("tunnel_metrics","ok",started)}
+
+    def privileged_diagnostics(self, device_id: str | None = None) -> dict:
+        started=self._guard("privileged_diagnostics","viewer",device_id)
+        from .extra_diagnostics import privileged_diagnostics
+        data=privileged_diagnostics(self.config)
+        return {"data":data,"operation_id":self.audit.record("privileged_diagnostics","ok",started)}
 
     def network_inventory(self, device_id: str | None = None) -> dict:
         from .diagnostics import network_inventory
@@ -663,6 +711,10 @@ class Agent:
         names = [{"name": "sandbox", "access": "write"}]
         names.extend({"name": name, "access": spec.access}
                      for name, spec in sorted(self.config.workspaces.items()))
+        for item in names:
+            item["configured_access"] = item["access"]
+            if ROLES[self.config.role] < ROLES["operator"]:
+                item["access"] = "read"
         return {"workspaces": names, "operation_id": self.audit.record("list_workspaces", "ok", started)}
 
     def list_files(self, path: str = ".", device_id: str | None = None,

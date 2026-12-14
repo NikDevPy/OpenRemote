@@ -163,7 +163,24 @@ class Backend:
             except (OSError,ValueError,TypeError):
                 profiles.append({"name":name,"device_id":"Unavailable","role":"unknown",
                     "selected":path==self.config_path,"ready":False,"policy":{}})
+        workspace_access=[{"name":"sandbox","configured":"write"}]
+        workspace_access.extend({"name":name,"configured":spec.access} for name,spec in sorted(config.workspaces.items()))
+        for item in workspace_access:
+            item["effective"]="read" if config.role=="viewer" else item["configured"]
+        timing={"samples":0,"mean_ms":None}
+        db=state/"audit.sqlite3"
+        if db.is_file() and not db.is_symlink():
+            import sqlite3
+            try:
+                from contextlib import closing
+                with closing(sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True,timeout=.2)) as conn:
+                    row=conn.execute("SELECT COUNT(*), AVG(duration_ms) FROM (SELECT duration_ms FROM audit ORDER BY rowid DESC LIMIT 100)").fetchone()
+                    timing={"samples":row[0],"mean_ms":round(row[1],2) if row[1] is not None else None}
+            except (OSError,sqlite3.Error):
+                pass
         return {
+            "workspace_access": workspace_access,
+            "audit_timing": timing,
             "local_id": config.device_id,
             "role": config.role,
             "ad_hoc": config.ad_hoc_enabled,

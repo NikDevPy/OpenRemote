@@ -777,6 +777,13 @@ class MainWindow(QMainWindow):
             layout.addLayout(line)
         layout.addWidget(text_label(self.tr("policy_note"),"micro"))
         body.addWidget(pane)
+        pane,layout=card(self.tr("effective_workspace_access"))
+        for item in s.get("workspace_access",[]):
+            layout.addWidget(text_label(f'{item["name"]}: {item["effective"]} ({self.tr("configured_access")}: {item["configured"]})'))
+        timing=s.get("audit_timing",{})
+        if timing.get("mean_ms") is not None:
+            layout.addWidget(text_label(self.tr("audit_latency",ms=timing["mean_ms"],n=timing["samples"]),"micro"))
+        body.addWidget(pane)
         for key, title, id_key in (("terminals","terminals_status","terminal_id"),
                                     ("privileged","privileged_status","request_id")):
             pane,layout=card(self.tr(title))

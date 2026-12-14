@@ -28,7 +28,7 @@ class ReleaseCanary(unittest.IsolatedAsyncioTestCase):
                 async with stdio_client(primary) as (r,w):
                     async with ClientSession(r,w) as s:
                         await s.initialize()
-                        self.assertEqual(len((await s.list_tools()).tools),84)
+                        self.assertEqual(len((await s.list_tools()).tools),92)
                         result=await s.call_tool("write_text",{"path":"private.txt","content":"canary"})
                         self.assertFalse(result.isError,str(result.content))
                         started=await s.call_tool("start_job",{"argv":["/usr/bin/python3","-u","-c","import time;print('CANARY',flush=True);time.sleep(2)"],"timeout_seconds":15})

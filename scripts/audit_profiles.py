@@ -25,8 +25,8 @@ def audit(primary,secondary):
         for right in (b.root,b.state):
             if overlap(left,right):errors.append("state_or_root_overlap")
     for name,ws in b.workspaces.items():
-        for left in (a.root,a.state,*[x.root for x in a.workspaces.values()]):
-            if overlap(left,ws.root):errors.append("secondary_workspace_overlap:"+name)
+        for left in (a.root,a.state,*[x.path for x in a.workspaces.values()]):
+            if overlap(left,ws.path):errors.append("secondary_workspace_overlap:"+name)
     if b.role!="viewer" or b.ad_hoc_enabled or b.commands or b.peers or b.workspaces or any((
         b.desktop_enabled,b.desktop_input_enabled,b.desktop_clipboard_enabled,b.terminal_enabled,
         b.git_write_enabled,b.user_service_units,b.privileged_enabled,b.privileged_system_units,

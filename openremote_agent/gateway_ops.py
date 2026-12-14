@@ -19,6 +19,14 @@ CHUNK = 131072
 BATCH_TOOLS = {
     "system_info": set(),
     "capabilities": set(),
+    "cpu_inventory": set(),
+    "disk_inventory": set(),
+    "thermal_metrics": set(),
+    "memory_inventory": set(),
+    "list_commands": set(),
+    "tunnel_metrics": set(),
+    "privileged_diagnostics": set(),
+
     "process_list": {"limit","sort"},
     "file_stat": {"path","workspace"},
     "host_metrics": {"workspace"},
@@ -149,6 +157,7 @@ class GatewayOperations:
         size=0
         deadline=time.monotonic()+45
         for tool,device,args in normalized:
+            item_started=time.monotonic()
             entry={"tool":tool,"device_id":device}
             if time.monotonic()>=deadline:
                 entry["status"]="time_limit"
@@ -164,6 +173,7 @@ class GatewayOperations:
                         entry.update(status="ok",result=result)
                 except (ValueError,PermissionError,OSError,TimeoutError,TypeError):
                     entry["status"]="failed"
+            entry["duration_ms"]=round((time.monotonic()-item_started)*1000,2)
             items.append(entry)
-        return {"items":items,"output_bytes":size,
+        return {"items":items,"output_bytes":size,"duration_ms":round((time.monotonic()-started)*1000,2),
                 "operation_id":self.agent.audit.record("batch_query","ok",started)}

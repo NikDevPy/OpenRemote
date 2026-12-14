@@ -15,6 +15,15 @@ from .engine import Agent
 
 REQUIRED_ROLES = {
     "system_info": "viewer",
+    "cpu_inventory": "viewer",
+    "disk_inventory": "viewer",
+    "disk_health": "viewer",
+    "thermal_metrics": "viewer",
+    "memory_inventory": "viewer",
+    "list_commands": "viewer",
+    "tunnel_metrics": "viewer",
+    "privileged_diagnostics": "viewer",
+
     "file_stat": "viewer",
     "tree_change": "operator",
     "process_list": "viewer",
@@ -244,8 +253,8 @@ class Router:
             self.agent.audit.record(tool, "unknown_device", started)
             raise ValueError("Устройство отсутствует в списке разрешённых")
         if ROLES[self.agent.config.role] < ROLES[min_role]:
-            self.agent.audit.record(tool, "forbidden", started)
-            raise PermissionError(f"Для операции необходима роль {min_role}")
+            op_id=self.agent.audit.record(tool, "forbidden", started)
+            raise PermissionError(f"PERMISSION_DENIED: Для операции необходима роль {min_role}; operation_id={op_id}")
 
         # Удалённый Agent отдельно проверяет собственные роли и свой sandbox.
         remote_args = dict(arguments)
