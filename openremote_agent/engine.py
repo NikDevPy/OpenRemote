@@ -274,6 +274,56 @@ class Agent:
                     continue
         return {"usb":usb,"serial":ports[:256],"operation_id":self.audit.record("hardware_inventory","ok",started)}
 
+    def _privileged_queue(self,op,device_id):
+        from .privileged import PrivilegedQueue
+        started=self._guard(op,"admin",device_id)
+        if not self.config.privileged_enabled:
+            raise PermissionError("Privileged operations disabled by device owner")
+        return PrivilegedQueue(self.config.state),started
+
+    def privileged_request(self, action: str, target: str = "", device_id: str | None = None) -> dict:
+        q,started=self._privileged_queue("privileged_request",device_id)
+        result=q.request(self.config,action,target)
+        result["operation_id"]=self.audit.record("privileged_request","queued",started)
+        return result
+
+    def privileged_list(self, device_id: str | None = None) -> dict:
+        q,started=self._privileged_queue("privileged_list",device_id)
+        result=q.list()
+        result["operation_id"]=self.audit.record("privileged_list","ok",started)
+        return result
+
+    def privileged_status(self, request_id: str, device_id: str | None = None) -> dict:
+        q,started=self._privileged_queue("privileged_status",device_id)
+        result=q.status(request_id)
+        result["operation_id"]=self.audit.record("privileged_status","ok",started)
+        return result
+
+    def privileged_cancel(self, request_id: str, device_id: str | None = None) -> dict:
+        q,started=self._privileged_queue("privileged_cancel",device_id)
+        result=q.cancel(request_id)
+        result["operation_id"]=self.audit.record("privileged_cancel","ok",started)
+        return result
+
+    def capabilities(self, device_id: str | None = None) -> dict:
+        started=self._guard("capabilities","viewer",device_id)
+        c=self.config
+        return {"device_id":c.device_id,"role":c.role,"version":"0.8.0",
+                "features":{"ad_hoc":c.ad_hoc_enabled,"desktop":c.desktop_enabled,
+                    "desktop_input":c.desktop_input_enabled,"clipboard":c.desktop_clipboard_enabled,
+                    "terminal":c.terminal_enabled,"git_write":c.git_write_enabled,
+                    "privileged":c.privileged_enabled,
+                    "user_service_control":bool(c.user_service_units)},
+                "tunnel_reference":{"checked_date":"2026-12-14","request_deadline_seconds":120,
+                    "serialized_envelope_bytes":10485760,"requests_per_minute":600,
+                    "pending_queue":1000,"source":"https://developers.openai.com/api/docs/guides/secure-mcp-tunnels"},
+                "agent_budgets":{"direct_command_seconds":60,"copy_seconds":55,
+                    "batch_seconds":45,"binary_chunk_bytes":131072,
+                    "copy_bytes":4194304,"resumable_file_bytes":1073741824,
+                    "job_max_seconds":21600,"privileged_review_seconds":300,
+                    "recommended_status_poll_seconds":2},
+                "operation_id":self.audit.record("capabilities","ok",started)}
+
     def network_inventory(self, device_id: str | None = None) -> dict:
         from .diagnostics import network_inventory
         started = self._guard("network_inventory", "viewer", device_id)

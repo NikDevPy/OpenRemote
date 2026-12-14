@@ -15,6 +15,11 @@ from .engine import Agent
 
 REQUIRED_ROLES = {
     "system_info": "viewer",
+    "capabilities": "viewer",
+    "privileged_request": "admin",
+    "privileged_status": "admin",
+    "privileged_list": "admin",
+    "privileged_cancel": "admin",
     "archive_list": "viewer",
     "archive_create": "operator",
     "archive_extract": "operator",
@@ -207,6 +212,16 @@ class Router:
         if target == self.agent.config.device_id:
             # Локальная реализация ещё раз проверяет роли и пути.
             fn = getattr(self.agent, tool)
+            # Do not expose desktop capture/input through cooperating 0.8 agents
+            # while an owner is reviewing or authenticating a privileged action.
+            # Status and disconnect remain available.
+            if tool.startswith("desktop_") and tool not in {"desktop_status", "desktop_disconnect"}:
+                from .resources import shared_lease
+                try:
+                    with shared_lease("privileged-operation"):
+                        return fn(**arguments)
+                except TimeoutError:
+                    raise PermissionError("Desktop access suspended during local privileged review") from None
             if tool in {"execute_command", "run_argv", "git_inspect", "service_status", "git_change", "service_control"}:
                 return await fn(**arguments)
             return fn(**arguments)

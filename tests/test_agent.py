@@ -157,6 +157,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     "list_files", "read_text", "write_text", "replace_text",
                     "search_files", "host_metrics", "git_inspect", "service_status",
                     "copy_file", "batch_query",
+                    "capabilities", "privileged_request", "privileged_status", "privileged_list", "privileged_cancel",
                     "desktop_clipboard_read", "desktop_clipboard_write", "desktop_window_action",
                     "archive_list", "archive_create", "archive_extract",
                     "batch_read", "batch_edit", "make_directory", "git_change", "service_control",
@@ -211,6 +212,11 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 queried = await session.call_tool("batch_query", {"queries": [{"tool": "system_info"}, {"tool": "read_text", "arguments": {"path": "copied.txt"}}]})
                 self.assertFalse(queried.isError, str(queried.content))
                 self.assertEqual(queried.structuredContent["items"][1]["result"]["content"], "works")
+                cap = await session.call_tool("capabilities", {})
+                self.assertFalse(cap.isError, str(cap.content))
+                self.assertFalse(cap.structuredContent["features"]["privileged"])
+                denied_root = await session.call_tool("privileged_request", {"action": "diagnostic"})
+                self.assertTrue(denied_root.isError)
                 net = await session.call_tool("network_inventory", {})
                 self.assertFalse(net.isError)
                 self.assertIn("interfaces", net.structuredContent)

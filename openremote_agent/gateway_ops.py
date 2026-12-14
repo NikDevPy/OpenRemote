@@ -18,6 +18,7 @@ CHUNK = 131072
 # No mutators, arbitrary commands, desktop data or recursive batches.
 BATCH_TOOLS = {
     "system_info": set(),
+    "capabilities": set(),
     "host_metrics": {"workspace"},
     "hardware_inventory": set(),
     "network_inventory": set(),

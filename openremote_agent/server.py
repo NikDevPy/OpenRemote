@@ -81,6 +81,29 @@ class HardwareResult(TypedDict):
     serial: list[dict]
     operation_id: str
 
+class CapabilitiesResult(TypedDict):
+    device_id: str
+    role: str
+    version: str
+    features: dict[str, bool]
+    tunnel_reference: dict
+    agent_budgets: dict
+    operation_id: str
+
+class PrivilegedListResult(TypedDict):
+    requests: list[dict]
+    operation_id: str
+
+class PrivilegedResult(TypedDict):
+    request_id: str
+    action: str
+    target: str
+    state: str
+    expires_at: int
+    exit_code: int | None
+    review_launched: bool
+    operation_id: str
+
 class CopyFileResult(TypedDict):
     completed: bool
     size: int
@@ -319,6 +342,25 @@ class DesktopWindowActionResult(TypedDict):
     sent: bool
     operation_id: str
 
+class DesktopMoveResult(TypedDict):
+    moved: bool
+    x: int
+    y: int
+    operation_id: str
+
+class DesktopDragResult(TypedDict):
+    dragged: bool
+    from_x: int
+    from_y: int
+    to_x: int
+    to_y: int
+    operation_id: str
+
+class DesktopScrollResult(TypedDict):
+    scrolled: bool
+    steps: int
+    operation_id: str
+
 class DesktopStatusResult(TypedDict):
     connected: bool
     input_granted: bool
@@ -394,6 +436,11 @@ class Server:
                 "выполнять произвольные argv от имени пользователя ОС. "
                 "Этот инструмент высокорисковый: учитывай подтверждение клиента, "
                 "безопасность ОС и не обходи ограничения платформы."
+                " Secure MCP Tunnel имеет общий дедлайн 120 секунд и предел оболочки 10 МиБ;"
+                " используй start_job и порционное чтение для долгих операций, не повторяй"
+                " неоднозначно завершившиеся записи без проверки состояния."
+                " privileged_request только ставит локальную задачу; пароль никогда не запрашивай"
+                " в чате, не управляй экраном во время авторизации. Проверяй статус с паузой."
             ),
         )
         read = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -403,6 +450,11 @@ class Server:
         # Назначение команды задаётся локальной политикой и может быть необратимым.
         command_write = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
         self.mcp.tool(annotations=read)(self.system_info)
+        self.mcp.tool(annotations=read)(self.capabilities)
+        self.mcp.tool(annotations=command_write)(self.privileged_request)
+        self.mcp.tool(annotations=read)(self.privileged_status)
+        self.mcp.tool(annotations=read)(self.privileged_list)
+        self.mcp.tool(annotations=command_write)(self.privileged_cancel)
         self.mcp.tool(annotations=replace_write)(self.copy_file)
         self.mcp.tool(annotations=read)(self.batch_query)
         self.mcp.tool(annotations=read)(self.archive_list)
@@ -569,6 +621,27 @@ class Server:
                               device_id: str | None = None) -> CommandResult:
         """Request start, stop or restart of an explicitly owner-allowed systemd user unit. Asynchronous systemd request; poll service_status to verify completion."""
         return await self.router.call("service_control", {"unit":unit,"action":action,"workspace":workspace}, device_id)
+
+    async def privileged_request(self, action: str, target: str = "",
+                                 device_id: str | None = None) -> PrivilegedResult:
+        """Queue an owner-allowed privileged operation and open local review. Actions: diagnostic, service_start/stop/restart, apt_update, apt_install. No arbitrary root argv. Never ask for a password in chat. Poll status, do not repeat or control the desktop during authentication."""
+        return await self.router.call("privileged_request", {"action":action,"target":target}, device_id)
+
+    async def privileged_list(self, device_id: str | None = None) -> PrivilegedListResult:
+        """List local privileged requests, including pending and ambiguous results. No credentials or command output."""
+        return await self.router.call("privileged_list", {}, device_id)
+
+    async def privileged_status(self, request_id: str, device_id: str | None = None) -> PrivilegedResult:
+        """Check status of a previously queued local privileged request; no password or command output."""
+        return await self.router.call("privileged_status", {"request_id":request_id}, device_id)
+
+    async def privileged_cancel(self, request_id: str, device_id: str | None = None) -> PrivilegedResult:
+        """Cancel only an unclaimed pending request. Never kill a running system operation."""
+        return await self.router.call("privileged_cancel", {"request_id":request_id}, device_id)
+
+    async def capabilities(self, device_id: str | None = None) -> CapabilitiesResult:
+        """Return local policy flags and documented Secure MCP Tunnel defaults, not live quotas. Use jobs for long work, bounded chunks for files, and spaced status polls."""
+        return await self.router.call("capabilities", {}, device_id)
 
     async def network_inventory(self, device_id: str | None = None) -> NetworkResult:
         """Read local network interfaces, IP addresses and counters. No remote probes or packet capture."""
@@ -806,19 +879,19 @@ class Server:
         return await self.router.call("desktop_click",
                                       {"x": x, "y": y, "button": button}, device_id)
 
-    async def desktop_move(self, x: int, y: int, device_id: str | None = None) -> dict:
+    async def desktop_move(self, x: int, y: int, device_id: str | None = None) -> DesktopMoveResult:
         """Перемести указатель для проверки hover; координаты последнего скриншота."""
         return await self.router.call("desktop_move", {"x": x, "y": y}, device_id)
 
     async def desktop_drag(self, x: int, y: int, to_x: int, to_y: int,
-                           steps: int = 12, device_id: str | None = None) -> dict:
+                           steps: int = 12, device_id: str | None = None) -> DesktopDragResult:
         """Безопасно проведи мышью с зажатой левой кнопкой по заданному отрезку."""
         return await self.router.call("desktop_drag", {
             "x": x, "y": y, "to_x": to_x, "to_y": to_y, "steps": steps
         }, device_id)
 
     async def desktop_scroll(self, x: int, y: int, steps: int,
-                             device_id: str | None = None) -> dict:
+                             device_id: str | None = None) -> DesktopScrollResult:
         """Прокрутка в точке (x,y) от -15 до +15 шагов по вертикали."""
         return await self.router.call("desktop_scroll", {
             "x": x, "y": y, "steps": steps
@@ -912,6 +985,7 @@ def main() -> None:
                 "workspaces": sorted(config.workspaces),
                 "ad_hoc_enabled": config.ad_hoc_enabled,
                 "terminal_enabled": config.terminal_enabled,
+                "privileged_enabled": config.privileged_enabled,
                 "desktop_clipboard_enabled": config.desktop_clipboard_enabled,
                 "git_write_enabled": config.git_write_enabled,
                 "user_service_units": list(config.user_service_units),

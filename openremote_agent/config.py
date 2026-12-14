@@ -98,6 +98,10 @@ class Config:
     desktop_clipboard_enabled: bool = False
     git_write_enabled: bool = False
     user_service_units: tuple[str, ...] = ()
+    privileged_enabled: bool = False
+    privileged_system_units: tuple[str, ...] = ()
+    privileged_packages: tuple[str, ...] = ()
+    privileged_apt_update: bool = False
 
     def __post_init__(self) -> None:
         if not DEVICE_RE.fullmatch(self.device_id):
@@ -121,6 +125,17 @@ class Config:
                     r"[A-Za-z0-9][A-Za-z0-9_.@:-]{0,150}\.(?:service|timer|socket)", unit)
                     for unit in self.user_service_units)):
             raise ValueError("user_service_units must contain explicit unit names")
+        if type(self.privileged_enabled) is not bool or type(self.privileged_apt_update) is not bool:
+            raise ValueError("Invalid privileged flags")
+        if (not isinstance(self.privileged_system_units, tuple) or len(self.privileged_system_units)>64
+                or any(not isinstance(x,str) or not re.fullmatch(
+                    r"[A-Za-z0-9][A-Za-z0-9_.@:-]{0,150}\.(?:service|timer|socket)",x)
+                    for x in self.privileged_system_units)):
+            raise ValueError("Invalid privileged system unit allowlist")
+        if (not isinstance(self.privileged_packages, tuple) or len(self.privileged_packages)>64
+                or any(not isinstance(x,str) or not re.fullmatch(r"[a-z0-9][a-z0-9+.-]{0,99}",x)
+                    for x in self.privileged_packages)):
+            raise ValueError("Invalid privileged package allowlist")
         if self.desktop_input_enabled and not self.desktop_enabled:
             raise ValueError("Управление экраном требует desktop_enabled")
         if not self.root.is_absolute() or not self.state.is_absolute():
@@ -146,7 +161,7 @@ def load_config(path: Path) -> Config:
     if not path.is_file() or path.is_symlink() or st.st_uid != os.getuid() or st.st_mode & 0o022:
         raise ValueError("Конфигурация должна принадлежать пользователю и не допускать чужой записи")
     data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or set(data) - {"device_id", "root", "state", "role", "commands", "peers", "workspaces", "ad_hoc_enabled", "desktop_enabled", "desktop_input_enabled", "terminal_enabled", "desktop_clipboard_enabled", "git_write_enabled", "user_service_units"}:
+    if not isinstance(data, dict) or set(data) - {"device_id", "root", "state", "role", "commands", "peers", "workspaces", "ad_hoc_enabled", "desktop_enabled", "desktop_input_enabled", "terminal_enabled", "desktop_clipboard_enabled", "git_write_enabled", "user_service_units", "privileged_enabled", "privileged_system_units", "privileged_packages", "privileged_apt_update"}:
         raise ValueError("Неизвестные ключи конфигурации")
     entries = data.get("commands", {})
     if not isinstance(entries, dict):
@@ -181,6 +196,10 @@ def load_config(path: Path) -> Config:
     units = data.get("user_service_units", [])
     if not isinstance(units, list):
         raise ValueError("user_service_units must be a list")
+    system_units = data.get("privileged_system_units", [])
+    packages = data.get("privileged_packages", [])
+    if not isinstance(system_units,list) or not isinstance(packages,list):
+        raise ValueError("Privileged allowlists must be lists")
     return Config(
         device_id=data["device_id"], root=Path(data["root"]),
         state=Path(data["state"]), role=data.get("role", "viewer"),
@@ -192,4 +211,8 @@ def load_config(path: Path) -> Config:
         desktop_clipboard_enabled=data.get("desktop_clipboard_enabled", False),
         git_write_enabled=data.get("git_write_enabled", False),
         user_service_units=tuple(units),
+        privileged_enabled=data.get("privileged_enabled",False),
+        privileged_system_units=tuple(system_units),
+        privileged_packages=tuple(packages),
+        privileged_apt_update=data.get("privileged_apt_update",False),
     )
