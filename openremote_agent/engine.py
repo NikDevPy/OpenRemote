@@ -18,6 +18,7 @@ from .checkpoints import Checkpoints
 from .coordination import Coordinator
 from .transfers import Transfers
 from .desktop_ipc import DesktopClient
+from .terminals import Terminals
 
 
 class Agent:
@@ -158,6 +159,84 @@ class Agent:
                   "role": self.config.role, "online": True}
         result["operation_id"] = self.audit.record("system_info", "ok", started)
         return result
+
+    def _terminal_guard(self, op, device_id):
+        started = self._guard(op, "admin", device_id)
+        if not (self.config.ad_hoc_enabled and self.config.terminal_enabled):
+            self.audit.record(op, "disabled", started)
+            raise PermissionError("Terminal requires explicit owner terminal_enabled and ad_hoc_enabled")
+        return started
+
+    def _terminal_op(self, op, method, device_id, *args):
+        started = self._terminal_guard(op, device_id)
+        try:
+            result = getattr(Terminals(self.config.state, self.coordinator), method)(*args)
+        except (ValueError, OSError, PermissionError, TimeoutError):
+            self.audit.record(op, "denied_or_failed", started)
+            raise
+        result["operation_id"] = self.audit.record(op, "ok", started)
+        return result
+
+    def terminal_start(self, argv: list[str], workspace: str = "sandbox",
+                       rows: int = 24, cols: int = 80, timeout: int = 3600,
+                       resource: str = "", device_id: str | None = None) -> dict:
+        self._terminal_guard("terminal_start", device_id)
+        with self._file_area(workspace, writing=True) as area:
+            return self._terminal_op("terminal_start", "start", device_id,
+                                     argv, area.root, rows, cols, timeout, resource)
+
+    def terminal_list(self, device_id: str | None = None) -> dict:
+        return self._terminal_op("terminal_list", "list", device_id)
+
+    def terminal_status(self, terminal_id: str, device_id: str | None = None) -> dict:
+        return self._terminal_op("terminal_status", "status", device_id, terminal_id)
+
+    def terminal_read(self, terminal_id: str, offset: int = -1, limit: int = 4096,
+                      device_id: str | None = None) -> dict:
+        return self._terminal_op("terminal_read", "read", device_id, terminal_id, offset, limit)
+
+    def terminal_write(self, terminal_id: str, text: str, device_id: str | None = None) -> dict:
+        return self._terminal_op("terminal_write", "write", device_id, terminal_id, text)
+
+    def terminal_resize(self, terminal_id: str, rows: int, cols: int,
+                        device_id: str | None = None) -> dict:
+        return self._terminal_op("terminal_resize", "resize", device_id, terminal_id, rows, cols)
+
+    def terminal_close(self, terminal_id: str, device_id: str | None = None) -> dict:
+        return self._terminal_op("terminal_close", "close", device_id, terminal_id)
+
+    def terminal_purge(self, terminal_id: str, device_id: str | None = None) -> dict:
+        return self._terminal_op("terminal_purge", "purge", device_id, terminal_id)
+
+    def hardware_inventory(self, device_id: str | None = None) -> dict:
+        """Read Linux USB and serial device metadata; never open serial ports."""
+        from pathlib import Path
+        import stat
+        started = self._guard("hardware_inventory", "viewer", device_id)
+        usb = []
+        root = Path("/sys/bus/usb/devices")
+        for dev in sorted(root.glob("*"))[:128]:
+            try:
+                def attr(name):
+                    return (dev/name).read_text(errors="replace").strip()[:200]
+                usb.append({"device":dev.name, "vendor_id":attr("idVendor"),
+                            "product_id":attr("idProduct"),
+                            "manufacturer":attr("manufacturer") if (dev/"manufacturer").is_file() else "",
+                            "product":attr("product") if (dev/"product").is_file() else ""})
+            except OSError:
+                continue
+        ports = []
+        for pattern in ("ttyUSB*", "ttyACM*", "ttyS*", "ttyAMA*", "ttyTHS*", "serial/by-id/*", "serial/by-path/*"):
+            for port in sorted(Path("/dev").glob(pattern))[:128]:
+                try:
+                    if not stat.S_ISCHR(port.stat().st_mode):
+                        continue
+                    ports.append({"path":str(port), "target":str(port.resolve()),
+                                  "resource":f"serial:{os.major(port.stat().st_rdev)}:{os.minor(port.stat().st_rdev)}",
+                                  "readable":os.access(port,os.R_OK), "writable":os.access(port,os.W_OK)})
+                except OSError:
+                    continue
+        return {"usb":usb,"serial":ports[:256],"operation_id":self.audit.record("hardware_inventory","ok",started)}
 
     def host_metrics(self, workspace: str = "sandbox", device_id: str | None = None) -> dict:
         """Small, read-only host snapshot; no process arguments or environment."""
@@ -392,7 +471,7 @@ class Agent:
     def start_job(self, argv: list[str], workspace: str = "sandbox",
                   timeout_seconds: int = 3600, device_id: str | None = None,
                   task_label: str | None = None,
-                  idempotency_key: str | None = None) -> dict:
+                  idempotency_key: str | None = None, resource: str = "") -> dict:
         """Launch detached process with bounded logs; survives stdio disconnect."""
         started = self._guard("start_job", "admin", device_id)
         if not self.config.ad_hoc_enabled:
@@ -401,7 +480,7 @@ class Agent:
         try:
             with self._file_area(workspace) as area:
                 result = self.jobs.start(argv, str(area.root), timeout_seconds,
-                                         task_label=task_label, idempotency_key=idempotency_key)
+                                         task_label=task_label, idempotency_key=idempotency_key, resource=resource)
         except JobAdmissionError as exc:
             self.audit.record("start_job", "denied", started)
             raise ValueError(str(exc)) from None

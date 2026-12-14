@@ -15,6 +15,16 @@ from .engine import Agent
 
 REQUIRED_ROLES = {
     "system_info": "viewer",
+    "hardware_inventory": "viewer",
+    "terminal_start": "admin",
+    "terminal_list": "admin",
+    "terminal_status": "admin",
+    "terminal_read": "admin",
+    "terminal_write": "admin",
+    "terminal_resize": "admin",
+    "terminal_close": "admin",
+    "terminal_purge": "admin",
+
     "host_metrics": "viewer",
     "git_inspect": "admin",
     "service_status": "admin",

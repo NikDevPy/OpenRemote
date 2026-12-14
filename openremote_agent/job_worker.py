@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack
+from .resources import shared_lease
 import json
 import os
 from pathlib import Path
@@ -28,6 +30,18 @@ async def execute(folder: Path) -> None:
     spec_path = folder / "spec.json"
     spec = json.loads(spec_path.read_text())
     spec_path.unlink()
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(shared_lease(spec.get("resource", "")))
+        except TimeoutError:
+            save_result(folder, {"status": "resource_busy", "exit_code": None,
+                                 "ended_at": int(time.time()),
+                                 "stdout_truncated": False, "stderr_truncated": False})
+            return
+        await execute_command(folder, spec)
+
+
+async def execute_command(folder: Path, spec: dict) -> None:
     cancel = folder / "cancel"
     running = None
     cancelled = False

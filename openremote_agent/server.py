@@ -36,6 +36,51 @@ class ListResult(TypedDict):
     truncated: bool
     operation_id: str
 
+class TerminalStatusResult(TypedDict):
+    terminal_id: str
+    state: str
+    exit_code: int | None
+    resource: str
+    error: str | None
+    worker_pid: int | None
+    child_pid: int | None
+    operation_id: str
+
+class TerminalListResult(TypedDict):
+    terminals: list[dict]
+    operation_id: str
+
+class TerminalReadResult(TypedDict):
+    text: str
+    data_base64: str
+    offset: int
+    next_offset: int
+    end_offset: int
+    truncated: bool
+    operation_id: str
+
+class TerminalWriteResult(TypedDict):
+    written: int
+    operation_id: str
+
+class TerminalResizeResult(TypedDict):
+    rows: int
+    cols: int
+    operation_id: str
+
+class TerminalCloseResult(TypedDict):
+    state: str
+    operation_id: str
+
+class TerminalPurgeResult(TypedDict):
+    purged: bool
+    operation_id: str
+
+class HardwareResult(TypedDict):
+    usb: list[dict]
+    serial: list[dict]
+    operation_id: str
+
 class SearchResult(TypedDict):
     matches: list[dict]
     scanned: int
@@ -286,6 +331,16 @@ class Server:
         # Назначение команды задаётся локальной политикой и может быть необратимым.
         command_write = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
         self.mcp.tool(annotations=read)(self.system_info)
+        self.mcp.tool(annotations=read)(self.hardware_inventory)
+        self.mcp.tool(annotations=command_write)(self.terminal_start)
+        self.mcp.tool(annotations=read)(self.terminal_list)
+        self.mcp.tool(annotations=read)(self.terminal_status)
+        self.mcp.tool(annotations=read)(self.terminal_read)
+        self.mcp.tool(annotations=command_write)(self.terminal_write)
+        self.mcp.tool(annotations=write)(self.terminal_resize)
+        self.mcp.tool(annotations=command_write)(self.terminal_close)
+        self.mcp.tool(annotations=replace_write)(self.terminal_purge)
+
         self.mcp.tool(annotations=read)(self.host_metrics)
         self.mcp.tool(annotations=read)(self.git_inspect)
         self.mcp.tool(annotations=read)(self.service_status)
@@ -328,6 +383,47 @@ class Server:
         self.mcp.tool(annotations=command_write)(self.desktop_key)
         self.mcp.tool(annotations=command_write)(self.desktop_type_text)
         self.mcp.tool(annotations=write)(self.desktop_disconnect)
+
+    async def hardware_inventory(self, device_id: str | None = None) -> HardwareResult:
+        """List USB device IDs and serial device paths/permissions. No serial port is opened."""
+        return await self.router.call("hardware_inventory", {}, device_id)
+
+    async def terminal_start(self, argv: list[str], workspace: str = "sandbox",
+                             rows: int = 24, cols: int = 80, timeout: int = 3600,
+                             resource: str = "", device_id: str | None = None) -> TerminalStatusResult:
+        """Start a persistent Linux PTY with the OS user's privileges. Admin and explicit terminal/ad-hoc opt-in required. Optional cooperative resource name."""
+        return await self.router.call("terminal_start", {"argv":argv, "workspace":workspace,
+            "rows":rows,"cols":cols,"timeout":timeout,"resource":resource}, device_id)
+
+    async def terminal_list(self, device_id: str | None = None) -> TerminalListResult:
+        """List PTY sessions in this agent's private state."""
+        return await self.router.call("terminal_list", {}, device_id)
+
+    async def terminal_status(self, terminal_id: str, device_id: str | None = None) -> TerminalStatusResult:
+        """Inspect one PTY session."""
+        return await self.router.call("terminal_status", {"terminal_id":terminal_id}, device_id)
+
+    async def terminal_read(self, terminal_id: str, offset: int = -1, limit: int = 4096,
+                            device_id: str | None = None) -> TerminalReadResult:
+        """Read a bounded PTY byte range. Offset -1 reads tail; use next_offset for polling."""
+        return await self.router.call("terminal_read", {"terminal_id":terminal_id,"offset":offset,"limit":limit}, device_id)
+
+    async def terminal_write(self, terminal_id: str, text: str, device_id: str | None = None) -> TerminalWriteResult:
+        """Send UTF-8 input to PTY, including newline or control characters; return accepted byte count."""
+        return await self.router.call("terminal_write", {"terminal_id":terminal_id,"text":text}, device_id)
+
+    async def terminal_resize(self, terminal_id: str, rows: int, cols: int,
+                              device_id: str | None = None) -> TerminalResizeResult:
+        """Resize PTY terminal."""
+        return await self.router.call("terminal_resize", {"terminal_id":terminal_id,"rows":rows,"cols":cols}, device_id)
+
+    async def terminal_close(self, terminal_id: str, device_id: str | None = None) -> TerminalCloseResult:
+        """Close PTY and signal its terminal process group. Check status until closed."""
+        return await self.router.call("terminal_close", {"terminal_id":terminal_id}, device_id)
+
+    async def terminal_purge(self, terminal_id: str, device_id: str | None = None) -> TerminalPurgeResult:
+        """Remove retained output/state of a finished PTY. Cannot purge active sessions."""
+        return await self.router.call("terminal_purge", {"terminal_id":terminal_id}, device_id)
 
     async def host_metrics(self, workspace: str = "sandbox", device_id: str | None = None) -> HostMetricsResult:
         """CPU count, load, memory, uptime and workspace disk usage."""
@@ -452,12 +548,13 @@ class Server:
     async def start_job(self, argv: list[str], device_id: str | None = None,
                         workspace: str = "sandbox", timeout_seconds: int = 3600,
                         task_label: str | None = None,
-                        idempotency_key: str | None = None) -> JobStartResult:
-        """Start a potentially destructive long-running command as the target OS user; requires admin and ad_hoc_enabled. Output and status are persisted after MCP disconnect; maximum 6h."""
-        return await self.router.call("start_job", {
-            "argv": argv, "workspace": workspace, "timeout_seconds": timeout_seconds,
-            "task_label": task_label, "idempotency_key": idempotency_key,
-        }, device_id)
+                        idempotency_key: str | None = None, resource: str = "") -> JobStartResult:
+        """Start a potentially destructive long-running command as the target OS user; requires admin and ad_hoc_enabled. Output and status are persisted after MCP disconnect; maximum 6h. Optional shared resource lease prevents overlapping cooperating jobs and PTYs."""
+        args = {"argv": argv, "workspace": workspace, "timeout_seconds": timeout_seconds,
+                "task_label": task_label, "idempotency_key": idempotency_key}
+        if resource:
+            args["resource"] = resource
+        return await self.router.call("start_job", args, device_id)
 
     async def job_status(self, job_id: str, device_id: str | None = None) -> JobStatusResult:
         """Check a previously started job's persisted status without blocking. Requires admin."""
@@ -639,6 +736,7 @@ def main() -> None:
                 "peers": sorted(config.peers),
                 "workspaces": sorted(config.workspaces),
                 "ad_hoc_enabled": config.ad_hoc_enabled,
+                "terminal_enabled": config.terminal_enabled,
                 "ready": True
             }, ensure_ascii=False, indent=2))
             return

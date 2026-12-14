@@ -17,7 +17,7 @@ def prepare(home: Path, device_id: str = "terra-secondary") -> Path:
         path.mkdir(mode=0o700, parents=True, exist_ok=False)
     data = {"device_id": device_id, "root": str(root), "state": str(state),
             "role": "viewer", "ad_hoc_enabled": False, "desktop_enabled": False,
-            "desktop_input_enabled": False, "commands": {}, "peers": {}, "workspaces": {}}
+            "desktop_input_enabled": False, "terminal_enabled": False, "commands": {}, "peers": {}, "workspaces": {}}
     target = config / "agent.json"
     with target.open("x", encoding="utf-8") as f:
         json.dump(data, f, indent=2)

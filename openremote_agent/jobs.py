@@ -126,7 +126,7 @@ class Jobs:
             try:
                 meta = self._load(p / "meta.json")
                 result = self._load(p / "result.json")
-                if result.get("status") not in {"completed", "failed", "cancelled", "timed_out", "spawn_error", "worker_error"}:
+                if result.get("status") not in {"completed", "failed", "cancelled", "timed_out", "spawn_error", "worker_error", "resource_busy"}:
                     continue
                 if any(f.name not in allowed or f.is_symlink() or not f.is_file() for f in p.iterdir()):
                     continue
@@ -156,7 +156,7 @@ class Jobs:
 
     def start(self, argv: list[str], cwd: str, timeout_seconds: int = 3600,
               task_label: str | None = None,
-              idempotency_key: str | None = None) -> dict:
+              idempotency_key: str | None = None, resource: str = "") -> dict:
         """Admit one background job atomically across concurrent MCP processes.
 
         Caller-provided labels are organizational only, not authenticated chat
@@ -177,10 +177,12 @@ class Jobs:
         if idempotency_key is not None and (not isinstance(idempotency_key, str)
                 or not re.fullmatch(r"[a-zA-Z0-9_.:-]{8,128}", idempotency_key)):
             raise JobAdmissionError("Idempotency key must be 8–128 safe characters")
+        from .resources import normalize_resource
+        resource = normalize_resource(resource)
         key_hash = (hashlib.sha256(idempotency_key.encode()).hexdigest()
                     if idempotency_key else None)
         fingerprint = hashlib.sha256(json.dumps(
-            [argv, cwd, timeout_seconds, task_label],
+            [argv, cwd, timeout_seconds, task_label] + ([resource] if resource else []),
             separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
         with self.coordinator.lock("jobs", "admission", timeout=5):
@@ -217,7 +219,7 @@ class Jobs:
             job_id = uuid.uuid4().hex
             folder = self.root / job_id
             folder.mkdir(mode=0o700)
-            spec = {"argv": argv, "cwd": cwd, "timeout_seconds": timeout_seconds}
+            spec = {"argv": argv, "cwd": cwd, "timeout_seconds": timeout_seconds, "resource": resource}
             atomic_json(folder / "spec.json", spec)
             try:
                 # Detached worker survives its caller's MCP/SSH connection.
@@ -225,8 +227,9 @@ class Jobs:
                 try:
                     pid = os.posix_spawn(
                         sys.executable,
-                        [sys.executable, str(Path(__file__).with_name("job_worker.py")), str(folder)],
-                        {"PATH": "/usr/bin:/bin", "HOME": os.path.expanduser("~"), "LANG": "C.UTF-8"},
+                        [sys.executable, "-m", "openremote_agent.job_worker", str(folder)],
+                        {"PATH": "/usr/bin:/bin", "HOME": os.path.expanduser("~"), "LANG": "C.UTF-8",
+                         "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
                         file_actions=[
                             (os.POSIX_SPAWN_DUP2, devnull, 0),
                             (os.POSIX_SPAWN_DUP2, devnull, 1),

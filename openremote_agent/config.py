@@ -94,6 +94,7 @@ class Config:
     ad_hoc_enabled: bool = False
     desktop_enabled: bool = False
     desktop_input_enabled: bool = False
+    terminal_enabled: bool = False
 
     def __post_init__(self) -> None:
         if not DEVICE_RE.fullmatch(self.device_id):
@@ -104,6 +105,8 @@ class Config:
             raise ValueError("ad_hoc_enabled должен быть bool")
         if type(self.desktop_enabled) is not bool or type(self.desktop_input_enabled) is not bool:
             raise ValueError("desktop_enabled/desktop_input_enabled должны быть bool")
+        if type(self.terminal_enabled) is not bool:
+            raise ValueError("terminal_enabled must be bool")
         if self.desktop_input_enabled and not self.desktop_enabled:
             raise ValueError("Управление экраном требует desktop_enabled")
         if not self.root.is_absolute() or not self.state.is_absolute():
@@ -129,7 +132,7 @@ def load_config(path: Path) -> Config:
     if not path.is_file() or path.is_symlink() or st.st_uid != os.getuid() or st.st_mode & 0o022:
         raise ValueError("Конфигурация должна принадлежать пользователю и не допускать чужой записи")
     data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or set(data) - {"device_id", "root", "state", "role", "commands", "peers", "workspaces", "ad_hoc_enabled", "desktop_enabled", "desktop_input_enabled"}:
+    if not isinstance(data, dict) or set(data) - {"device_id", "root", "state", "role", "commands", "peers", "workspaces", "ad_hoc_enabled", "desktop_enabled", "desktop_input_enabled", "terminal_enabled"}:
         raise ValueError("Неизвестные ключи конфигурации")
     entries = data.get("commands", {})
     if not isinstance(entries, dict):
@@ -168,4 +171,5 @@ def load_config(path: Path) -> Config:
         ad_hoc_enabled=data.get("ad_hoc_enabled", False),
         desktop_enabled=data.get("desktop_enabled", False),
         desktop_input_enabled=data.get("desktop_input_enabled", False),
+        terminal_enabled=data.get("terminal_enabled", False),
     )

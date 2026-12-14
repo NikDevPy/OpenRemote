@@ -25,8 +25,9 @@ entire OS user's data. For genuinely independent trust domains use distinct
 OS users or containers, not just separate profile files. Do not copy the
 primary SSH peers or unrestricted workspaces by default. Cooperative
 job/file coordination is scoped to the agent state; two separate state roots
-do not share those locks. Shared hardware and overlapping writable repositories
-require separate device-level coordination before concurrent destructive work.
+do not share those locks. In 0.8.0, PTY and background jobs can opt into a shared
+named resource lease across profiles on the same host and UID. See [TERMINALS](TERMINALS.md).
+Other commands and external programs do not participate.
 
 The new tools search_files and host_metrics are viewer operations. git_inspect
 and service_status retain admin/ad_hoc policy. Existing tunnel clients are

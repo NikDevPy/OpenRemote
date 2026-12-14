@@ -156,6 +156,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     "system_info", "probe_device", "list_devices", "list_workspaces",
                     "list_files", "read_text", "write_text", "replace_text",
                     "search_files", "host_metrics", "git_inspect", "service_status",
+                    "hardware_inventory", "terminal_start", "terminal_list", "terminal_status",
+                    "terminal_read", "terminal_write", "terminal_resize", "terminal_close", "terminal_purge",
                     "execute_command", "run_argv", "preview_command", "audit_tail",
                     "start_job", "job_status", "list_jobs", "job_output", "job_snapshot",
                     "task_checkpoint", "task_resume", "list_tasks", "cancel_job", "purge_job",
@@ -184,6 +186,11 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 metrics = await session.call_tool("host_metrics", {})
                 self.assertFalse(metrics.isError)
                 self.assertGreater(metrics.structuredContent["cpu_count"], 0)
+                inventory = await session.call_tool("hardware_inventory", {})
+                self.assertFalse(inventory.isError)
+                self.assertIn("serial", inventory.structuredContent)
+                blocked = await session.call_tool("terminal_list", {})
+                self.assertTrue(blocked.isError)
                 result = await session.call_tool("execute_command", {"command_id": "python-version"})
                 self.assertEqual(result.structuredContent["exit_code"], 0)
                 denied = await session.call_tool("execute_command", {"command_id": "not-allowed"})
